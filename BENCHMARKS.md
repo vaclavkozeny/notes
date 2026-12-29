@@ -18,3 +18,11 @@ snímku v aplikaci. Nezahrnuje doručení klávesy, práci GPU, compositor ani d
 | RAM po startu (RSS / PSS) | – | 86 / 52 MB |
 | RAM s otevřenou dlouhou poznámkou | – | 89 / 54 MB |
 | RAM po hledání s 5 000 výsledky | – | 94 / 59 MB |
+
+### Po přibalení písem a ikon (2026-12-29, c86f879)
+
+| Metrika | Naměřeno |
+|---|---|
+| První snímek, teplá cache (5 běhů) | 149–187 ms |
+| Psaní uprostřed 5 000 řádků (66 vstupů) | medián 1,5 ms, p95 2,0 ms, nejhůř 3,6 ms |
+| RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | 87 / 51, 90 / 54, 96 / 60 MB |

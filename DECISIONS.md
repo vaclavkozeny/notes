@@ -66,6 +66,7 @@
 - Hledání skončí po 5 000 řádcích a oznámí to.
 - Panely a rozměry se zatím nedají nastavit; konfigurace umí `vault`, písma (`font_family` poznámky, `ui_font_family` okolí, `code_font_family` kód), `font_size`, `autosave_ms` a `[keys]`.
 - Složka s poznámkami se zadává argumentem nebo v konfiguraci, jinak se otevře naposledy použitá.
+  Když žádná není nebo zmizela, zeptá se systémovým dialogem (XDG portál).
 
 ### Vzhled
 

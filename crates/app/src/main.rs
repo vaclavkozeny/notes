@@ -14,7 +14,9 @@ mod workspace;
 
 use std::path::PathBuf;
 
-use gpui::{App, AppContext, Bounds, TaskExt, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    App, AppContext, Bounds, PathPromptOptions, TaskExt, WindowBounds, WindowOptions, px, size,
+};
 use notes_core::config::{APP_NAME, Config, Session};
 use notes_core::vault::Vault;
 
@@ -25,23 +27,18 @@ fn main() {
     let (config, config_problem) = Config::load();
     let session = Session::load();
     let argument = std::env::args_os().nth(1).map(PathBuf::from);
-    let path = argument
-        .or_else(|| config.vault.clone())
-        .or_else(|| session.vault.clone());
-    let Some(path) = path else {
-        eprintln!(
-            "Použití: {APP_NAME} SLOŽKA\n\
-             Příště se otevře naposledy použitá složka. Napevno ji jde nastavit\n\
-             v ~/.config/{APP_NAME}/config.toml: vault = \"/cesta/ke/složce\""
-        );
-        std::process::exit(2);
-    };
-    let vault = match Vault::open(&path) {
-        Ok(vault) => vault,
-        Err(error) => {
-            eprintln!("{}: {error}", path.display());
-            std::process::exit(1);
-        }
+    let chosen = argument.or_else(|| config.vault.clone());
+    let vault = match (&chosen, &session.vault) {
+        (Some(path), _) => match Vault::open(path) {
+            Ok(vault) => Some(vault),
+            Err(error) => {
+                eprintln!("{}: {error}", path.display());
+                std::process::exit(1);
+            }
+        },
+        // The last used folder may be gone; then ask for another one.
+        (None, Some(path)) => Vault::open(path).ok(),
+        (None, None) => None,
     };
 
     gpui_platform::application()
@@ -56,22 +53,62 @@ fn main() {
                 eprintln!("{problem}");
             }
             cx.on_window_closed(|cx, _| cx.quit()).detach();
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1100.), px(760.)),
-                    cx,
-                ))),
-                window_min_size: Some(size(px(280.), px(200.))),
-                app_id: Some(APP_NAME.into()),
-                ..Default::default()
-            };
-            cx.open_window(options, move |window, cx| {
-                window.set_window_title(APP_NAME);
-                window.on_next_frame(|_, _| timing::report("first frame", timing::start()));
-                cx.new(|cx| Workspace::new(vault, config, session, problems, window, cx))
+            if let Some(vault) = vault {
+                return open_window(vault, config, session, problems, cx);
+            }
+            let answer = cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Otevřít složku s poznámkami".into()),
+            });
+            cx.spawn(async move |cx| {
+                let result = match answer.await {
+                    Ok(Ok(Some(paths))) => paths
+                        .first()
+                        .map(|path| Vault::open(path).map_err(|error| error.to_string())),
+                    Ok(Err(error)) => Some(Err(error.to_string())),
+                    // Cancelled.
+                    Ok(Ok(None)) | Err(_) => None,
+                };
+                cx.update(|cx| match result {
+                    Some(Ok(vault)) => open_window(vault, config, session, problems, cx),
+                    Some(Err(error)) => {
+                        eprintln!(
+                            "Složku nejde vybrat: {error}\n\
+                             Zadej ji při spuštění: {APP_NAME} SLOŽKA"
+                        );
+                        cx.quit();
+                    }
+                    None => cx.quit(),
+                })
             })
-            .detach_and_log_err(cx);
-            cx.activate(true);
+            .detach();
         });
+}
+
+fn open_window(
+    vault: Vault,
+    config: Config,
+    session: Session,
+    problems: Vec<String>,
+    cx: &mut App,
+) {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1100.), px(760.)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(280.), px(200.))),
+        app_id: Some(APP_NAME.into()),
+        ..Default::default()
+    };
+    cx.open_window(options, move |window, cx| {
+        window.set_window_title(APP_NAME);
+        window.on_next_frame(|_, _| timing::report("first frame", timing::start()));
+        cx.new(|cx| Workspace::new(vault, config, session, problems, window, cx))
+    })
+    .detach_and_log_err(cx);
+    cx.activate(true);
 }
