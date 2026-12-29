@@ -26,3 +26,16 @@ snímku v aplikaci. Nezahrnuje doručení klávesy, práci GPU, compositor ani d
 | První snímek, teplá cache (5 běhů) | 149–187 ms |
 | Psaní uprostřed 5 000 řádků (66 vstupů) | medián 1,5 ms, p95 2,0 ms, nejhůř 3,6 ms |
 | RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | 87 / 51, 90 / 54, 96 / 60 MB |
+
+## Fáze 2 (2026-12-29, e7c886a)
+
+Stejný postup, vault není git repozitář.
+
+| Metrika | Cíl | Naměřeno |
+|---|---|---|
+| První snímek, teplá cache (5 běhů) | < 500 ms | 158–316 ms |
+| Psaní uprostřed 5 000 řádků (66 vstupů) | < 16 ms | medián 2,7 ms, p95 4,2 ms, nejhůř 5,8 ms |
+| CPU v klidu (10 s) | ~0 % | 0,1 % (jeden 10ms dílek) |
+| RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 88 / 52, 91 / 55, 96 / 59 MB |
+| Zavření s commitem a pushem na místní remote | – | 162 ms |
+| Zavření se zaseknutým pushem | limit 5 s | 5,05 s |
