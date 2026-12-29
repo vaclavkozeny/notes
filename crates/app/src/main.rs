@@ -10,6 +10,7 @@ mod math;
 mod math_commands;
 mod media;
 mod palette;
+mod planner;
 mod search_panel;
 mod sync_view;
 mod theme;

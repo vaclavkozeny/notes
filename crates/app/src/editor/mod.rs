@@ -282,6 +282,13 @@ impl Editor {
         }
     }
 
+    /// Selects everything, or puts the cursor to the end.
+    pub fn select_all(&mut self, selected: bool, cx: &mut Context<Self>) {
+        let end = self.text().len();
+        self.move_to(if selected { 0 } else { end }, false, cx);
+        self.move_to(end, selected, cx);
+    }
+
     pub fn selected_text(&self) -> &str {
         &self.text()[self.selection.range()]
     }

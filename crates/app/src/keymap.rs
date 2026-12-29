@@ -76,6 +76,14 @@ actions!(
         Cancel,
         Rename,
         Trash,
+        ShowCalendar,
+        ShowKanban,
+        PreviousPeriod,
+        NextPeriod,
+        Today,
+        UndoTask,
+        NextField,
+        PreviousField,
     ]
 );
 
@@ -90,6 +98,7 @@ type Entry = (
 const EDITOR: &str = "Editor";
 const NOTE: &str = "Editor && multiline";
 const MENU: &str = "Menu";
+const PLANNER: &str = "Planner";
 
 fn entries() -> Vec<Entry> {
     fn e(
@@ -215,6 +224,14 @@ fn entries() -> Vec<Entry> {
         e("cancel", &["escape"], "", Cancel),
         e("rename", &["f2"], "Tree", Rename),
         e("trash", &["delete"], "Tree", Trash),
+        e("show_calendar", &["ctrl-shift-c"], "", ShowCalendar),
+        e("show_kanban", &["ctrl-shift-k"], "", ShowKanban),
+        e("previous_period", &["left"], PLANNER, PreviousPeriod),
+        e("next_period", &["right"], PLANNER, NextPeriod),
+        e("today", &["t", "home"], PLANNER, Today),
+        e("undo_task", &["ctrl-z"], PLANNER, UndoTask),
+        e("next_field", &["tab"], "TaskForm", NextField),
+        e("previous_field", &["shift-tab"], "TaskForm", PreviousField),
     ]
 }
 

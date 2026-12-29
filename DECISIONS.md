@@ -117,3 +117,19 @@
 - Závorky a `$` se párují v celé poznámce kromě kódu. `$` za číslicí nebo písmenem se nepáruje kvůli cenám.
 - Četnost příkazů je v `~/.cache/notes/session.toml`, nic osobního se do vaultu nepíše.
 - Nabídka nad odkazy `[[` a hledání v poznámce ignorují diakritiku stejně jako fulltext.
+
+## Fáze 4
+
+- Klíče a formáty jsou ověřené v dokumentaci a zdrojácích TaskNotes. `dateModified` se píše jako v jeho `getCurrentTimestamp`
+  (místní čas, milisekundy, posun). Kromě toho čteme `status: true/false`, které TaskNotes také zná.
+- `core::frontmatter` není YAML parser. Mění jen hodnotu daného klíče na jeho řádku; co nezná (víceřádkové hodnoty,
+  seznamy, dvojitý klíč), odmítne změnit a řekne to.
+- Uvozovky původní hodnoty zůstanou, stejně tak sekundy v čase, když se mění jen den.
+- Změna se ukáže hned a zapíše se na pozadí. Do té doby se ignorují starší výsledky čtení vaultu.
+- Ctrl+Z vrací jen klíče, které přesun změnil, a jen když je mezitím nezměnil někdo jiný.
+- Název úkolu bez klíče `title` je název souboru, takže jeho úprava soubor přejmenuje a opraví odkazy.
+  Nový úkol dostane `title`, jen když název nejde použít pro soubor nebo je obsazený.
+- Zpožděný je nehotový úkol po `due`, bez `due` po `scheduled`.
+- Hotové úkoly bez `completedDate` jsou v kanbanu mezi staršími.
+- Přetažení do řádku „celý den“ odebere čas, do seznamu bez termínu odebere `scheduled`.
+- Barva úkolu a kategorie je název z palety (jako u složek) nebo `#rrggbb`.

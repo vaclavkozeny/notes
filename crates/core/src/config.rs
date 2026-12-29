@@ -24,6 +24,8 @@ pub struct Config {
     pub autosave_ms: u64,
     /// Folder for inserted images; `./name` is next to the note.
     pub attachments: String,
+    /// Folder for new tasks.
+    pub tasks: String,
     pub sync: Sync,
     pub math: Math,
     /// Terminal program with arguments, otherwise a usual one is searched for.
@@ -42,6 +44,7 @@ impl Default for Config {
             font_size: 16.,
             autosave_ms: 1000,
             attachments: "_graphics/Attachment".into(),
+            tasks: "_todo/tasks".into(),
             sync: Sync::default(),
             math: Math::default(),
             terminal: None,
@@ -125,6 +128,10 @@ pub struct Session {
     pub tabs: Vec<PathBuf>,
     pub active: Option<PathBuf>,
     pub expanded: Vec<PathBuf>,
+    /// The calendar or kanban was open instead of a note.
+    pub planner_open: bool,
+    /// `month`, `week` or `kanban`.
+    pub planner: String,
     /// How often commands in formulas were used.
     pub math_usage: BTreeMap<String, u32>,
 }

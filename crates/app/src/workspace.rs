@@ -13,9 +13,11 @@ use gpui::{
     ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
 };
 use notes_core::appearance::Appearance;
+use notes_core::categories::Categories;
 use notes_core::config::{APP_NAME, Config, Session};
 use notes_core::disk::{self, Fingerprint, SaveError};
 use notes_core::links::{self, LinkIndex, RenamePlan};
+use notes_core::tasks::{Fields, Index};
 use notes_core::vault::{self, FileKind, Vault, file_kind};
 use notes_core::watch::{self, Change, Watcher};
 use notes_sync::{Blocked, Engine, Options, State, Status, WorkTreeLock};
@@ -28,6 +30,7 @@ use crate::keymap::*;
 use crate::math_commands;
 use crate::media::Media;
 use crate::palette::{Palette, PaletteEvent};
+use crate::planner::{Job, Mode, Planner};
 use crate::search_panel::{SearchEvent, SearchPanel};
 use crate::sync_view;
 use crate::theme::{self, color};
@@ -65,6 +68,12 @@ pub(crate) enum Modal {
     ConfirmDiscard(Option<EntityId>),
     /// Images go to a folder that does not exist yet.
     ConfirmFolder(PendingImages),
+    /// The same for a new task.
+    ConfirmTaskFolder {
+        dir: PathBuf,
+        title: String,
+        fields: Fields,
+    },
     SyncLog,
     /// The last commit and push are running.
     Closing,
@@ -85,10 +94,10 @@ pub struct Workspace {
     tree: Entity<Tree>,
     search: Entity<SearchPanel>,
     sidebar: Sidebar,
-    sidebar_visible: bool,
-    narrow: bool,
+    pub(crate) sidebar_visible: bool,
+    pub(crate) narrow: bool,
     pub(crate) modal: Option<Modal>,
-    message: Option<SharedString>,
+    pub(crate) message: Option<SharedString>,
     /// Focused when there is no open note.
     focus: FocusHandle,
     /// Focused while a dialog without an input is open.
@@ -105,6 +114,11 @@ pub struct Workspace {
     pub(crate) find: Option<FindBar>,
     /// Heading to show once this note is open.
     pub(crate) pending_heading: Option<(PathBuf, String)>,
+    pub(crate) planner: Entity<Planner>,
+    pub(crate) task_jobs: mpsc::UnboundedSender<Job>,
+    task_index: Arc<Mutex<Index>>,
+    /// The newest scan of the vault; results of older ones are ignored.
+    scan: u64,
 }
 
 impl Workspace {
@@ -136,7 +150,11 @@ impl Workspace {
         let expanded: HashSet<PathBuf> = session.expanded.iter().cloned().collect();
         let tree = cx.new(|cx| Tree::new(root.clone(), expanded, cx));
         let search = cx.new(|cx| SearchPanel::new(root.clone(), ui_fonts.clone(), cx));
+        let planner = cx.new(|cx| Planner::new(ui_fonts.clone(), cx));
+        let (task_jobs, jobs) = mpsc::unbounded();
+        Self::start_task_jobs(jobs, cx);
         let subscriptions = vec![
+            cx.subscribe_in(&planner, window, Self::on_planner_event),
             cx.subscribe_in(&tree, window, Self::on_tree_event),
             cx.subscribe_in(&search, window, Self::on_search_event),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -183,12 +201,17 @@ impl Workspace {
             live: true,
             find: None,
             pending_heading: None,
+            planner,
+            task_jobs,
+            task_index: Arc::default(),
+            scan: 0,
             _subscriptions: subscriptions,
         };
         this.focus.focus(window, cx);
         // A click on an empty place must not take the keyboard from the note.
         let subscription = cx.on_focus(&this.focus.clone(), window, |this, window, cx| {
-            if this.active.is_some() && this.modal.is_none() {
+            let is_open = this.active.is_some() || this.planner.read(cx).visible;
+            if is_open && this.modal.is_none() {
                 this.focus_editor(window, cx);
             }
         });
@@ -202,6 +225,13 @@ impl Workspace {
         this.start_sync(cx);
         this.watch(cx);
         this.rescan(cx);
+        let mode = Mode::from_name(&session.planner);
+        if session.planner_open {
+            this.show_planner(mode, window, cx);
+        } else if let Some(mode) = mode {
+            this.planner
+                .update(cx, |planner, cx| planner.show(mode, cx));
+        }
         this.restore(session, window, cx);
         this
     }
@@ -211,7 +241,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn relative(&self, path: &Path) -> String {
+    pub(crate) fn relative(&self, path: &Path) -> String {
         path.strip_prefix(&self.vault.work_root)
             .unwrap_or(path)
             .to_string_lossy()
@@ -325,19 +355,29 @@ impl Workspace {
         }
     }
 
-    fn rescan(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn rescan(&mut self, cx: &mut Context<Self>) {
         let vault = self.vault.clone();
+        let tasks = self.task_index.clone();
+        let epoch = self.planner.read(cx).epoch();
+        self.scan += 1;
+        let scan_id = self.scan;
         let scan = cx.background_executor().spawn(async move {
             let nodes = vault.scan();
             let files = vault::files(&nodes);
             let index = LinkIndex::new(&vault, files.iter().map(PathBuf::as_path));
             let targets = embeds::link_targets(&index, &files, &vault.work_root);
             let appearance = Appearance::load(&vault.work_root);
-            (nodes, files, index, targets, appearance)
+            let mut task_index = tasks.lock().unwrap_or_else(PoisonError::into_inner);
+            let tasks = task_index.update(&files);
+            let categories = Categories::load(&vault.work_root);
+            (nodes, files, index, targets, appearance, tasks, categories)
         });
         cx.spawn(async move |this, cx| {
-            let (nodes, files, index, [notes, all], appearance) = scan.await;
+            let (nodes, files, index, [notes, all], appearance, tasks, categories) = scan.await;
             let _ = this.update(cx, |this, cx| {
+                if scan_id != this.scan {
+                    return;
+                }
                 // Saving a note does not change where links lead.
                 if this.files != files {
                     this.files = files;
@@ -348,6 +388,9 @@ impl Workspace {
                 timing::report("tree loaded", timing::start());
                 this.tree.update(cx, |tree, cx| tree.set_nodes(nodes, cx));
                 this.on_appearance(appearance, cx);
+                this.planner
+                    .update(cx, |planner, cx| planner.set_tasks(tasks, epoch, cx));
+                this.on_categories(categories, cx);
             });
         })
         .detach();
@@ -383,7 +426,11 @@ impl Workspace {
     }
 
     /// Looks whether other programs changed open notes. `None` checks all.
-    fn check_documents(&mut self, paths: Option<BTreeSet<PathBuf>>, cx: &mut Context<Self>) {
+    pub(crate) fn check_documents(
+        &mut self,
+        paths: Option<BTreeSet<PathBuf>>,
+        cx: &mut Context<Self>,
+    ) {
         for document in &self.documents {
             // A change of a parent folder concerns everything inside it.
             let concerned = paths.as_ref().is_none_or(|paths| {
@@ -565,7 +612,7 @@ impl Workspace {
 
     /// Saves without returning to the event loop. Used before closing and
     /// before operations that work with files on disk.
-    fn flush(&mut self, ix: usize, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn flush(&mut self, ix: usize, cx: &mut Context<Self>) -> bool {
         let document = &mut self.documents[ix];
         if document.conflict.is_some() {
             return false;
@@ -607,7 +654,9 @@ impl Workspace {
             FileKind::Note => {}
             FileKind::Drawing => return self.show("Kresby půjdou otevřít až ve fázi 5.", cx),
             FileKind::Base => {
-                return self.show("Soubory .base nahradí kalendář a kanban (fáze 4).", cx);
+                let text =
+                    "Soubory .base nahrazuje kalendář (Ctrl+Shift+C) a kanban (Ctrl+Shift+K).";
+                return self.show(text, cx);
             }
             FileKind::Other => return self.show("Tento typ souboru neumím otevřít.", cx),
         }
@@ -680,6 +729,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.hide_planner(cx);
         self.active = Some(ix);
         self.tab_scroll.scroll_to_item(ix);
         self.message = None;
@@ -711,6 +761,9 @@ impl Workspace {
     }
 
     pub(crate) fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.planner.read(cx).visible {
+            return self.planner.focus_handle(cx).focus(window, cx);
+        }
         match self.active {
             Some(ix) => self.documents[ix].editor.focus_handle(cx).focus(window, cx),
             None => self.focus.focus(window, cx),
@@ -783,7 +836,11 @@ impl Workspace {
                         .iter()
                         .position(|d| Some(&d.path) == active.as_ref())
                         .unwrap_or(0);
+                    let show_planner = this.planner.read(cx).visible;
                     this.activate(ix, None, window, cx);
+                    if show_planner {
+                        this.show_planner(None, window, cx);
+                    }
                 }
             });
         })
@@ -798,6 +855,8 @@ impl Workspace {
             tabs: self.documents.iter().map(|d| d.path.clone()).collect(),
             active: self.active.map(|ix| self.documents[ix].path.clone()),
             expanded,
+            planner_open: self.planner.read(cx).visible,
+            planner: self.planner.read(cx).mode.name().into(),
             math_usage: self.media.math_usage().clone().into_iter().collect(),
         };
         if let Err(error) = session.save() {
@@ -1012,6 +1071,10 @@ impl Workspace {
                     Err(error) => self.show(format!("Složku nejde vytvořit: {error}"), cx),
                 }
             }
+            Some(Modal::ConfirmTaskFolder { dir, title, fields }) => {
+                self.focus_editor(window, cx);
+                self.create_task(dir, title, fields, cx);
+            }
             Some(Modal::SyncLog) => self.focus_editor(window, cx),
             // The palette confirms by itself.
             other => self.modal = other,
@@ -1051,7 +1114,7 @@ impl Workspace {
         Ok(())
     }
 
-    fn plan_rename(
+    pub(crate) fn plan_rename(
         &mut self,
         from: PathBuf,
         to: PathBuf,
@@ -1144,6 +1207,8 @@ impl Workspace {
                 .update(cx, |editor, cx| editor.set_path(path, cx));
         }
         self.recent.iter_mut().for_each(update);
+        self.planner
+            .update(cx, |planner, _| planner.forget_undo(from));
     }
 
     fn trash(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1201,6 +1266,11 @@ impl Workspace {
 
     // Rendering.
 
+    /// The note on the screen; the calendar may be there instead.
+    fn note_shown(&self, cx: &App) -> Option<usize> {
+        self.active.filter(|_| !self.planner.read(cx).visible)
+    }
+
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         div()
             .id("tabs")
@@ -1213,8 +1283,36 @@ impl Workspace {
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll)
             .bg(color(theme::SURFACE))
+            .child({
+                let is_active = self.planner.read(cx).visible;
+                let tint = color(if is_active {
+                    theme::TEXT
+                } else {
+                    theme::SUBTLE
+                });
+                div()
+                    .id("planner")
+                    .flex_none()
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .map(|div| {
+                        if is_active {
+                            div.bg(color(theme::HIGHLIGHT))
+                        } else {
+                            div.hover(|style| style.bg(color(theme::OVERLAY)))
+                        }
+                    })
+                    .child(icon("calendar-days", 16., tint))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.show_planner(None, window, cx)
+                    }))
+            })
             .children(self.documents.iter().enumerate().map(|(ix, document)| {
-                let is_active = self.active == Some(ix);
+                let is_active = self.note_shown(cx) == Some(ix);
                 let marker = if document.conflict.is_some() {
                     Some(theme::LOVE)
                 } else {
@@ -1374,11 +1472,12 @@ impl Workspace {
     }
 
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let position = self.active.map(|ix| {
+        let shown = self.note_shown(cx);
+        let position = shown.map(|ix| {
             let (line, column) = self.documents[ix].editor.read(cx).position();
             format!("{line}:{column}")
         });
-        let state = self.active.map(|ix| {
+        let state = shown.map(|ix| {
             let document = &self.documents[ix];
             if document.conflict.is_some() {
                 "konflikt"
@@ -1388,8 +1487,7 @@ impl Workspace {
                 "uloženo"
             }
         });
-        let path = self
-            .active
+        let path = shown
             .map(|ix| self.relative(&self.documents[ix].path))
             .unwrap_or_default();
         div()
@@ -1553,6 +1651,13 @@ impl Workspace {
                 ))
                 .child(buttons("Vytvořit a vložit", cx))
                 .into_any_element(),
+            Modal::ConfirmTaskFolder { dir, .. } => ui::dialog("Vytvořit složku pro úkoly?")
+                .child(format!(
+                    "Složka {} zatím neexistuje. Jinou můžeš nastavit v config.toml jako tasks.",
+                    self.relative(dir)
+                ))
+                .child(buttons("Vytvořit", cx))
+                .into_any_element(),
             Modal::SyncLog => {
                 let status = self.sync_status.as_ref()?;
                 ui::dialog("Synchronizace")
@@ -1647,6 +1752,8 @@ impl Render for Workspace {
             self.sidebar_visible = !narrow;
         }
         let has_modal = self.modal.is_some();
+        let shown = self.note_shown(cx);
+        let has_planner = self.planner.read(cx).visible;
         let sidebar = self
             .sidebar_visible
             .then(|| self.render_sidebar(cx).into_any_element());
@@ -1658,15 +1765,16 @@ impl Render for Workspace {
             .flex_col()
             .child(self.render_tabs(cx))
             .children(self.render_blocked(cx))
-            .children(self.active.and_then(|ix| self.render_conflict(ix, cx)))
-            .children(self.render_find(cx))
-            .child(match self.active {
+            .children(shown.and_then(|ix| self.render_conflict(ix, cx)))
+            .children(shown.and_then(|_| self.render_find(cx)))
+            .child(match shown {
                 Some(ix) => div()
                     .flex_1()
                     .min_h_0()
                     .pl(px(if narrow { 12. } else { 32. }))
                     .pt_2()
                     .child(self.documents[ix].editor.clone()),
+                None if has_planner => div().flex_1().min_h_0().child(self.planner.clone()),
                 None => div()
                     .flex_1()
                     .flex()
@@ -1712,9 +1820,27 @@ impl Render for Workspace {
                     let dir = this.tree.read(cx).target_dir();
                     this.prompt(Prompt::NewNote { dir }, window, cx)
                 }))
-                .on_action(cx.listener(|this, _: &Find, window, cx| this.show_find(window, cx)))
-                .on_action(cx.listener(|this, _: &FindNext, _, cx| this.find_step(true, cx)))
-                .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.find_step(false, cx)))
+                .when(shown.is_some(), |div| {
+                    div.on_action(
+                        cx.listener(|this, _: &Find, window, cx| this.show_find(window, cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &FindNext, _, cx| this.find_step(true, cx)))
+                    .on_action(
+                        cx.listener(|this, _: &FindPrevious, _, cx| this.find_step(false, cx)),
+                    )
+                })
+                .on_action(cx.listener(|this, _: &ShowCalendar, window, cx| {
+                    let mode = this.planner.read(cx).mode;
+                    let mode = if mode == Mode::Kanban {
+                        Mode::Month
+                    } else {
+                        mode
+                    };
+                    this.show_planner(Some(mode), window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &ShowKanban, window, cx| {
+                    this.show_planner(Some(Mode::Kanban), window, cx)
+                }))
                 .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
                     this.live = !this.live;
                     let live = this.live;
@@ -1726,7 +1852,10 @@ impl Render for Workspace {
                 .on_action(cx.listener(|this, _: &Save, _, cx| this.save_all(cx)))
                 .on_action(cx.listener(|this, _: &SyncNow, _, cx| this.sync_now(cx)))
                 .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                    if let Some(ix) = this.active {
+                    if this.planner.read(cx).visible {
+                        this.hide_planner(cx);
+                        this.focus_editor(window, cx);
+                    } else if let Some(ix) = this.active {
                         this.close_tab(ix, window, cx)
                     }
                 }))

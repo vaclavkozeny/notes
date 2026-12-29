@@ -39,3 +39,16 @@ Stejný postup, vault není git repozitář.
 | RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 88 / 52, 91 / 55, 96 / 59 MB |
 | Zavření s commitem a pushem na místní remote | – | 162 ms |
 | Zavření se zaseknutým pushem | limit 5 s | 5,05 s |
+
+## Fáze 3 (2026-12-29, 73e6360)
+
+Stejný postup, živý náhled zapnutý.
+
+| Metrika | Cíl | Naměřeno |
+|---|---|---|
+| První snímek, teplá cache (5 běhů) | < 500 ms | 155–170 ms |
+| Načtený strom, teplá cache (5 běhů) | < 500 ms | 194–211 ms |
+| Psaní uprostřed 5 000 řádků (66 vstupů) | < 16 ms | medián 3,1 ms, p95 4,8 ms, nejhůř 7,3 ms |
+| Nabídka ve vzorci (vývojový build, 1 běh) | < 50 ms | nejhůř 18,2 ms |
+| CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
+| RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 95 / 61, 97 / 63, 112 / 78 MB |

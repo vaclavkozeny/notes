@@ -34,9 +34,21 @@ pub const FOLDER_COLORS: [(&str, u32); 6] = [
     ("iris", IRIS),
 ];
 
+/// Blue is not offered, it marks tasks without a category.
+pub const BLUE_NAME: &str = "#6fa8dc";
+
 pub fn folder_color(name: &str) -> Option<u32> {
     let found = FOLDER_COLORS.iter().find(|(known, _)| *known == name);
     found.map(|(_, value)| *value)
+}
+
+/// Name of a folder color or `#rrggbb`.
+pub fn named_color(name: &str) -> Option<u32> {
+    let hex = || {
+        let digits = name.strip_prefix('#').filter(|digits| digits.len() == 6)?;
+        u32::from_str_radix(digits, 16).ok()
+    };
+    folder_color(name).or_else(hex)
 }
 
 pub fn color(value: u32) -> Hsla {

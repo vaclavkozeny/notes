@@ -25,6 +25,8 @@ devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 | Ctrl+F, F3, Shift+F3 | hledání v poznámce, další, předchozí | `find`, `find_next`, `find_previous` |
 | Ctrl+B, Ctrl+I, Ctrl+K | tučné, kurzíva, odkaz | `bold`, `italic`, `insert_link` |
 | Tab, Shift+Tab | potvrdit nabídku, další a předchozí místo v šabloně | `indent`, `outdent` |
+| Ctrl+Shift+C, Ctrl+Shift+K | kalendář, kanban | `show_calendar`, `show_kanban` |
+| šipky, T, Ctrl+Z v kalendáři | předchozí a další období, dnešek, vrátit změnu | `previous_period`, `next_period`, `today`, `undo_task` |
 | Ctrl+Shift+S | synchronizovat hned | `sync_now` |
 | F2, Delete ve stromu | přejmenovat, přesunout do koše | `rename`, `trash` |
 | Ctrl+Q | konec | `quit` |
@@ -53,6 +55,7 @@ autosave_ms = 1000
 terminal = "foot"                    # jinak $TERMINAL a obvyklé programy
 
 attachments = "_graphics/Attachment"  # "./obrazky" = podsložka vedle poznámky
+tasks = "_todo/tasks"                # složka pro nové úkoly
 
 [math]
 menu = true                          # nabídka příkazů ve vzorcích

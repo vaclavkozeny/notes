@@ -60,6 +60,13 @@ icons![
     "link",
     "plus",
     "chevron-up",
+    "chevron-left",
+    "calendar-days",
+    "repeat",
+    "flag",
+    "circle",
+    "tag",
+    "trash-2",
 ];
 
 /// Icons offered for files and folders.
