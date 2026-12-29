@@ -29,6 +29,10 @@ fn main() {}
 ```
 ---
 | a | b |
+|---|--:|
+| **x** | $a \\| b$ [[N\\|odkaz]] |
+| dlouhá buňka |
+
 konec";
 
 fn open<'a>(text: &str, cx: &'a mut TestAppContext) -> (Entity<Editor>, &'a mut VisualTestContext) {
@@ -39,6 +43,7 @@ fn open<'a>(text: &str, cx: &'a mut TestAppContext) -> (Entity<Editor>, &'a mut 
         text: "Inter".into(),
         code: "JetBrains Mono".into(),
         size: 16.,
+        look: Default::default(),
     };
     let text = text.to_owned();
     let (editor, cx) = cx.add_window_view(|_, cx| {
@@ -69,7 +74,12 @@ fn check_visible(editor: &Entity<Editor>, cx: &mut VisualTestContext) {
         let visible = visible.expect("the cursor line is on the screen");
         assert!(visible.layout.height > px(0.), "folded at {head}");
         let inside = head - visible.start;
-        for fragment in visible.layout.rows.iter().flat_map(|row| &row.fragments) {
+        for fragment in visible
+            .layout
+            .parts()
+            .flatten()
+            .flat_map(|row| &row.fragments)
+        {
             let covered = fragment.source.start < inside && inside < fragment.source.end;
             assert!(
                 !covered || matches!(fragment.content, layout::Content::Text(_)),
@@ -149,6 +159,59 @@ fn folding_and_math_take_space_only_when_shown(cx: &mut TestAppContext) {
     let shown = heights(cx);
     assert_eq!(shown[3..6], [true, false, false]);
     assert_eq!(shown[9..13], [true, true, true, true]);
+}
+
+#[gpui::test]
+fn tables_have_aligned_columns(cx: &mut TestAppContext) {
+    let text = "úvod\n| a | číslo |\n|:-:|--:|\n| **tučně** | 1 |\n| x |\nkonec";
+    let text = text.replace("\nkonec", "\n\nkonec");
+    let (editor, cx) = open(&text, cx);
+    editor.read_with(cx, |editor, _| {
+        let layouts: Vec<_> = editor.visible.iter().map(|line| &line.layout).collect();
+        let edges = |ix: usize| layouts[ix].grid.as_ref().unwrap().edges.clone();
+        assert_eq!(edges(1).len(), 3);
+        assert!(edges(1) == edges(3) && edges(1) == edges(4));
+        assert_eq!(layouts[2].height, px(0.));
+        // Numbers end at the same place as their header.
+        let end = |ix: usize| {
+            let cell = layouts[ix].cells[1][0].fragments.last().unwrap();
+            f32::from(cell.x + cell.width)
+        };
+        assert!((end(1) - end(3)).abs() < 0.01);
+        // A missing cell is empty.
+        assert!(layouts[4].cells[1][0].fragments.is_empty());
+        // A click between the pipes gets into the cell.
+        let line = &editor.visible[3];
+        let middle = gpui::point((edges(3)[1] + edges(3)[2]) / 2., line.y + px(12.));
+        let offset = editor.offset_at(editor.bounds.origin + middle).unwrap();
+        assert!(["1", " "].contains(&&editor.text()[offset..offset + 1]));
+    });
+    // The source is shown when the cursor comes there.
+    place(&editor, text.find("číslo").unwrap(), cx);
+    editor.read_with(cx, |editor, _| {
+        assert!(editor.visible.iter().all(|line| line.layout.grid.is_none()));
+        assert!(editor.visible[2].layout.height > px(0.));
+    });
+}
+
+#[gpui::test]
+fn wide_tables_and_formulas_fit(cx: &mut TestAppContext) {
+    let words = "dlouhý text ".repeat(60);
+    let sum = (0..60).map(|ix| format!("x_{{{ix}}}")).collect::<Vec<_>>();
+    let sum = sum.join(" + ");
+    let text = format!("\n| a | b |\n|--|--|\n| {words} | ${sum}$ |\n\nsoučet ${sum}$, konec");
+    let (editor, cx) = open(&text, cx);
+    editor.read_with(cx, |editor, _| {
+        let right = editor.bounds.size.width - RIGHT_MARGIN;
+        for line in &editor.visible {
+            for row in line.layout.parts().flatten() {
+                let end = row.fragments.last().map_or(px(0.), |f| f.x + f.width);
+                assert!(end <= right + px(6.), "line {}: {end:?}", line.line);
+            }
+        }
+        // The formula goes on in more rows instead of being tiny.
+        assert!(editor.visible[5].layout.rows.len() > 1);
+    });
 }
 
 #[gpui::test]
@@ -439,6 +502,7 @@ fn help_can_be_turned_off(cx: &mut TestAppContext) {
             menu: false,
             auto_brackets: false,
             snippets: Default::default(),
+            ..Math::default()
         });
     });
     write(cx, "<end><left>x_i<right><enter>");

@@ -1,14 +1,16 @@
 //! The dialog with settings. Changes go to `config.toml` and work at once.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, KeystrokeEvent,
-    SharedString, Subscription, Window, div, prelude::*, px,
+    MouseButton, Pixels, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use notes_core::attachments;
 use notes_core::config::{Change, Config, Setting};
 
+use crate::assets::icon;
 use crate::document::View;
 use crate::editor::Editor;
 use crate::keymap::{self, NextField, NextTab, PreviousField, PreviousTab, Shortcut};
@@ -19,14 +21,16 @@ use crate::workspace::{Modal, Workspace, fonts};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     Look,
+    Style,
     Files,
     Formulas,
     Sync,
     Keys,
 }
 
-const SECTIONS: [(Section, &str); 5] = [
+const SECTIONS: [(Section, &str); 6] = [
     (Section::Look, "Vzhled"),
+    (Section::Style, "Styl"),
     (Section::Files, "Soubory"),
     (Section::Formulas, "Vzorce"),
     (Section::Sync, "Git"),
@@ -40,6 +44,49 @@ enum Kind {
     Program,
     Size,
     Whole { min: u64, max: u64 },
+    Color,
+}
+
+/// Offered in the section with colors; the second row is for backgrounds.
+const PALETTE: [&[u32]; 2] = [
+    &[
+        theme::LOVE,
+        theme::ORANGE,
+        theme::GOLD,
+        theme::GREEN,
+        theme::FOAM,
+        theme::PINE,
+        theme::BLUE,
+        theme::IRIS,
+        theme::ROSE,
+        theme::TEXT,
+    ],
+    &[
+        theme::BASE,
+        theme::SURFACE,
+        theme::OVERLAY,
+        0x000000,
+        0x111111,
+        0x1e1e1e,
+        0x282828,
+        0x1e1e2e,
+        0x0f1a20,
+        0x1a1f16,
+    ],
+];
+const DEFAULT: &str = "výchozí";
+
+const SMALLEST_TEXT: f32 = 8.;
+const LARGEST_TEXT: f32 = 48.;
+/// How far the wheel turns for one step of the text size.
+const ZOOM_STEP: f32 = 40.;
+
+/// Changes of the text size with the wheel.
+#[derive(Default)]
+pub(crate) struct Zoom {
+    turned: f32,
+    /// Not written to the configuration yet.
+    unsaved: Option<Task<()>>,
 }
 
 struct Field {
@@ -66,9 +113,28 @@ const fn field(
     }
 }
 
-const FIELDS: [Field; 11] = {
-    use Section::{Files, Look, Sync};
+const PERCENT: Kind = Kind::Whole { min: 50, max: 400 };
+
+const FIELDS: [Field; 28] = {
+    use Section::{Files, Formulas, Look, Style, Sync};
     [
+        field(Style, "style", "background", "Pozadí", Kind::Color),
+        field(Style, "style", "sidebar", "Strom souborů", Kind::Color),
+        field(Style, "style", "bold", "Tučné písmo", Kind::Color),
+        field(Style, "style", "italic", "Kurzíva", Kind::Color),
+        field(Style, "style", "h1_size", "Nadpis 1 (%)", PERCENT),
+        field(Style, "style", "h1_color", "Nadpis 1", Kind::Color),
+        field(Style, "style", "h2_size", "Nadpis 2 (%)", PERCENT),
+        field(Style, "style", "h2_color", "Nadpis 2", Kind::Color),
+        field(Style, "style", "h3_size", "Nadpis 3 (%)", PERCENT),
+        field(Style, "style", "h3_color", "Nadpis 3", Kind::Color),
+        field(Style, "style", "h4_size", "Nadpis 4 (%)", PERCENT),
+        field(Style, "style", "h4_color", "Nadpis 4", Kind::Color),
+        field(Style, "style", "h5_size", "Nadpis 5 (%)", PERCENT),
+        field(Style, "style", "h5_color", "Nadpis 5", Kind::Color),
+        field(Style, "style", "h6_size", "Nadpis 6 (%)", PERCENT),
+        field(Style, "style", "h6_color", "Nadpis 6", Kind::Color),
+        field(Formulas, "math", "scale", "Velikost (%)", PERCENT),
         field(Look, "", "font_family", "Písmo poznámek", Kind::Font),
         field(Look, "", "ui_font_family", "Písmo rozhraní", Kind::Font),
         field(Look, "", "code_font_family", "Písmo kódu", Kind::Font),
@@ -108,7 +174,25 @@ const FIELDS: [Field; 11] = {
 };
 
 fn values(config: &Config) -> [String; FIELDS.len()] {
+    let style = &config.style;
     [
+        style.background.clone(),
+        style.sidebar.clone(),
+        style.bold.clone(),
+        style.italic.clone(),
+        style.h1_size.to_string(),
+        style.h1_color.clone(),
+        style.h2_size.to_string(),
+        style.h2_color.clone(),
+        style.h3_size.to_string(),
+        style.h3_color.clone(),
+        style.h4_size.to_string(),
+        style.h4_color.clone(),
+        style.h5_size.to_string(),
+        style.h5_color.clone(),
+        style.h6_size.to_string(),
+        style.h6_color.clone(),
+        config.math.scale.to_string(),
         config.font_family.clone(),
         config.ui_font_family.clone(),
         config.code_font_family.clone(),
@@ -166,6 +250,14 @@ pub struct SettingsForm {
     _subscriptions: [Subscription; 2],
 }
 
+fn text_size(size: f32) -> Change {
+    Change {
+        table: "",
+        key: "font_size".into(),
+        value: Some(Setting::Number(size.into())),
+    }
+}
+
 fn read(kind: Kind, text: &str, cx: &App) -> Result<Option<Setting>, String> {
     let whole = |min: u64, max: u64| {
         let number = text.parse().ok().filter(|n| (min..=max).contains(n));
@@ -180,8 +272,11 @@ fn read(kind: Kind, text: &str, cx: &App) -> Result<Option<Setting>, String> {
             Setting::Text(text.into())
         }
         Kind::Folder if text.is_empty() => return Err("chybí složka".into()),
-        Kind::Program if text.is_empty() => return Ok(None),
-        Kind::Folder | Kind::Program => Setting::Text(text.into()),
+        Kind::Program | Kind::Color if text.is_empty() => return Ok(None),
+        Kind::Color if theme::named_color(text).is_none() => {
+            return Err("zadej barvu jako #rrggbb".into());
+        }
+        Kind::Folder | Kind::Program | Kind::Color => Setting::Text(text.into()),
         Kind::Size => {
             let size = text.replace(',', ".").parse().ok();
             let size = size.filter(|size| (8. ..=48.).contains(size));
@@ -258,6 +353,7 @@ impl Workspace {
         if self.modal.is_some() {
             return;
         }
+        self.store_zoom();
         let input = |hint: &'static str, value: String, cx: &mut Context<Self>| {
             let fonts = self.ui_fonts.clone();
             cx.new(|cx| {
@@ -272,6 +368,7 @@ impl Workspace {
             .map(|(value, field)| {
                 let hint = match field.kind {
                     Kind::Program => "podle $TERMINAL",
+                    Kind::Color => DEFAULT,
                     _ => "",
                 };
                 input(hint, value, cx)
@@ -298,6 +395,46 @@ impl Workspace {
             _subscriptions: [keystrokes, typing],
         }));
         self.open_section(Section::Look, window, cx);
+    }
+
+    /// Makes the text of notes bigger or smaller with the wheel.
+    pub(crate) fn zoom_text(&mut self, turned: Pixels, cx: &mut Context<Self>) {
+        self.zoom.turned += f32::from(turned);
+        let steps = (self.zoom.turned / ZOOM_STEP).trunc();
+        if steps == 0. {
+            return;
+        }
+        self.zoom.turned -= steps * ZOOM_STEP;
+        // A fast wheel must not jump over readable sizes.
+        let size = self.config.font_size + steps.signum();
+        let size = size.clamp(SMALLEST_TEXT, LARGEST_TEXT);
+        if size == self.config.font_size {
+            return;
+        }
+        self.config.font_size = size;
+        self.update_fonts(cx);
+        let shown = size.to_string().replace('.', ",");
+        self.show(format!("Velikost písma {shown}"), cx);
+        self.zoom.unsaved = Some(cx.spawn(async move |this, cx| {
+            let timer = cx.background_executor().timer(Duration::from_secs(1));
+            timer.await;
+            let write = cx.background_spawn(async move { Config::change(&[text_size(size)]) });
+            let result = write.await;
+            let _ = this.update(cx, |this, cx| {
+                this.zoom.unsaved = None;
+                if let Err(error) = result {
+                    this.show(error, cx);
+                }
+            });
+        }));
+    }
+
+    /// Writes the size right now, nothing would do it later.
+    pub(crate) fn store_zoom(&mut self) {
+        if self.zoom.unsaved.take().is_some() {
+            // The size is not worth stopping the end of the application.
+            let _ = Config::change(&[text_size(self.config.font_size)]);
+        }
     }
 
     fn settings(&mut self) -> Option<&mut SettingsForm> {
@@ -403,6 +540,19 @@ impl Workspace {
 
     fn apply_config(&mut self, config: Config, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.config, config);
+        self.update_fonts(cx);
+        if let Some(problem) = keymap::bind(&self.config, cx).into_iter().next() {
+            self.show(problem, cx);
+        }
+        if old.sync != self.config.sync {
+            // The old one finishes what it is doing and ends.
+            self.sync = None;
+            self.sync_status = None;
+            self.start_sync(cx);
+        }
+    }
+
+    fn update_fonts(&mut self, cx: &mut Context<Self>) {
         (self.fonts, self.ui_fonts) = fonts(&self.config);
         for document in &self.documents {
             let fonts = self.fonts.clone();
@@ -428,15 +578,89 @@ impl Workspace {
             find.input
                 .update(cx, |input, cx| input.set_fonts(fonts, cx));
         }
-        if let Some(problem) = keymap::bind(&self.config, cx).into_iter().next() {
-            self.show(problem, cx);
+        cx.notify();
+    }
+
+    /// Puts a color into the field where the cursor is.
+    fn pick_color(&mut self, value: Option<u32>, window: &Window, cx: &mut Context<Self>) {
+        let Some(form) = self.settings() else { return };
+        let mut fields = FIELDS.iter().zip(&form.inputs);
+        let focused = fields.find(|(field, input)| {
+            field.kind == Kind::Color && input.focus_handle(cx).is_focused(window)
+        });
+        match focused.map(|(_, input)| input.clone()) {
+            Some(input) => {
+                let text = value.map_or(String::new(), |value| format!("#{value:06x}"));
+                input.update(cx, |input, cx| {
+                    input.set_input(&text, text.len()..text.len(), cx)
+                });
+            }
+            None => form.error = Some("Nejdřív klikni do pole s barvou.".into()),
         }
-        if old.sync != self.config.sync {
-            // The old one finishes what it is doing and ends.
-            self.sync = None;
-            self.sync_status = None;
-            self.start_sync(cx);
-        }
+        cx.notify();
+    }
+
+    fn render_palette(&self, cx: &mut Context<Self>) -> Div {
+        let dot = |id: usize, value: Option<u32>, cx: &mut Context<Self>| {
+            div()
+                .id(("palette", id))
+                .size(px(20.))
+                .rounded_full()
+                .border_1()
+                .border_color(color(theme::MUTED))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .map(|dot| match value {
+                    Some(value) => dot.bg(color(value)),
+                    None => dot.child(icon("x", 12., color(theme::MUTED))),
+                })
+                // The cursor stays in the field.
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.pick_color(value, window, cx)
+                }))
+        };
+        let mut id = 0;
+        let rows = PALETTE.map(|row| {
+            let dots: Vec<_> = row
+                .iter()
+                .map(|value| Some(*value))
+                .chain([None])
+                .map(|value| {
+                    id += 1;
+                    dot(id, value, cx)
+                })
+                .collect();
+            div().flex().flex_wrap().gap_2().children(dots)
+        });
+        div().flex().flex_col().gap_2().children(rows)
+    }
+
+    fn render_field(field: &Field, input: &Entity<Editor>, cx: &App) -> Div {
+        let width = match field.kind {
+            Kind::Color => 110.,
+            _ if field.section == Section::Style => 60.,
+            _ => 280.,
+        };
+        let swatch = (field.kind == Kind::Color).then(|| {
+            let value = theme::named_color(input.read(cx).text().trim());
+            div()
+                .flex_none()
+                .size(px(20.))
+                .rounded_md()
+                .border_1()
+                .border_color(color(theme::MUTED))
+                .when_some(value, |swatch, value| swatch.bg(color(value)))
+        });
+        let input = ui::field().w(px(width)).max_w_full().child(input.clone());
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(input)
+            .children(swatch)
     }
 
     pub(crate) fn render_settings(
@@ -457,18 +681,36 @@ impl Workspace {
             }))
         });
         let fields = FIELDS.iter().zip(&form.inputs);
-        let fields = fields
+        let mut fields = fields
             .filter(|(field, _)| field.section == form.section)
-            .map(|(field, input)| {
-                let label = div().w(px(160.)).flex_none().child(field.label);
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .child(label.text_color(color(theme::SUBTLE)))
-                    .child(ui::field().w(px(280.)).max_w_full().child(input.clone()))
-            });
+            .peekable();
+        let mut rows = Vec::new();
+        while let Some((field, input)) = fields.next() {
+            let label = div().w(px(160.)).flex_none().child(field.label);
+            let mut row = div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(label.text_color(color(theme::SUBTLE)))
+                .child(Self::render_field(field, input, cx));
+            // Size and color of a heading belong together.
+            if field.key.ends_with("_size")
+                && let Some((color, input)) = fields.next_if(|(next, _)| next.kind == Kind::Color)
+            {
+                row = row.child(Self::render_field(color, input, cx).ml_2());
+            }
+            rows.push(row);
+        }
+        let fields = (!rows.is_empty()).then(|| {
+            let list = div().id("fields").min_h_0().flex_shrink(1.);
+            let list = list.overflow_y_scroll().flex().flex_col();
+            let is_long = form.section == Section::Style;
+            list.map(|list| if is_long { list.gap_1() } else { list.gap_3() })
+                .children(rows)
+        });
+        let palette = (form.section == Section::Style).then(|| self.render_palette(cx));
         let flags = FLAGS
             .iter()
             .enumerate()
@@ -488,7 +730,9 @@ impl Workspace {
             Section::Sync => "Platí jen pro složku v git repozitáři.",
             Section::Keys if form.recording.is_some() => "Stiskni novou zkratku, Esc ji nemění.",
             Section::Keys => "Klikni na zkratku, kterou chceš změnit.",
-            Section::Look | Section::Formulas => "",
+            Section::Look => "Velikost písma mění i Shift a kolečko myši nad poznámkou.",
+            Section::Style => "Barva z nabídky se vloží do pole s kurzorem, × vrátí výchozí.",
+            Section::Formulas => "",
         };
         ui::dialog("Nastavení")
             .max_w(px(600.))
@@ -510,6 +754,7 @@ impl Workspace {
             .child(div().flex().flex_wrap().gap_1().children(tabs))
             .children(flags)
             .children(fields)
+            .children(palette)
             .when(!note.is_empty(), |dialog| {
                 dialog.child(div().text_color(color(theme::MUTED)).child(note))
             })

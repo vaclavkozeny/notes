@@ -149,7 +149,7 @@
 - Otočené prvky jdou posouvat, ne měnit jejich velikost.
 - Text se kreslí písmem aplikace, ne ručním písmem Excalidrawu. Zalomení uložené v souboru se
   používá tak, jak je, a přepočítá se až při změně textu nebo tvaru.
-- Barvy se pro tmavý motiv převádějí stejně jako v Excalidrawu, v souboru zůstávají původní.
+- Kresby jsou na bílém pozadí v barvách ze souboru, i když je zbytek aplikace tmavý (změněno 2026-12-29, dřív se převáděly).
 - Šrafovaná výplň se kreslí jako plná; v souboru zůstává.
 - Psaný text se do kresby zapíše po Esc, kliknutí vedle nebo při zavření záložky.
 - Vadnou kresbu na disku aplikace nikdy nepřepíše, ukáže konflikt.
@@ -176,3 +176,14 @@
   kterou už ve stejném místě má jiná akce. V konfiguraci má akce vždy jen jednu vlastní zkratku.
 - Vypnutí synchronizace neudělá poslední commit; změny počkají v pracovním stromu.
 - Knihovny pro dlopen jsou v balíčku v RPATH, ne v `LD_LIBRARY_PATH`, aby je nedědil git a terminál.
+
+## Připomínky po fázi 7
+
+- Tabulka se vykreslí, když v ní není kurzor; jinak je vidět její zdroj, stejně jako u vzorců a calloutů. Buňky navíc
+  oproti hlavičce se neukážou (tak to má i GFM), ve zdroji zůstávají. O šířce sloupců rozhoduje prvních 300 řádků.
+- Vzorec v textu delší než řádek se zalomí za znaménkem nebo relací mimo závorky. Teprve co zalomit nejde, se zmenší.
+- Velikost vzorců a nadpisů je v procentech textu, takže Shift a kolečko mění všechno najednou. Export do PDF
+  nastavený styl nepoužívá.
+- Barva stromu platí i pro lištu s kartami a stavový řádek. Text zůstává světlý, světlé pozadí tedy není vhodné.
+- Pravoúhlá šipka z Excalidrawu se přidáním bodu změní na obyčejnou lomenou, protože pravoúhlou by si Excalidraw
+  při další úpravě přepočítal po svém. Připojení k tvarům zůstane. Dokud se neohne, nemění se.

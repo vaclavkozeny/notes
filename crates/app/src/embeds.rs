@@ -67,6 +67,7 @@ impl Workspace {
                 cx.notify();
             }
             EditorEvent::Follow(target) => self.follow(editor, target.clone(), window, cx),
+            EditorEvent::Zoom(delta) => self.zoom_text(*delta, cx),
             EditorEvent::PasteImage(image) => {
                 let images = vec![ImageSource::Clipboard(image.clone())];
                 self.insert_images(editor.entity_id(), images, window, cx);

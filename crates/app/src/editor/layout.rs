@@ -2,6 +2,7 @@
 //! All offsets are relative to the line, so a layout stays valid while other
 //! lines change.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
@@ -12,7 +13,10 @@ use gpui::{
     StrikethroughStyle, TextRun, UnderlineStyle, Window, font, px,
 };
 use markdown::blocks::{CalloutKind, Role};
+use markdown::math::breaks;
 use markdown::preview::{Kind, Piece, Projection, Style, Target, Token, View};
+use markdown::table::Align;
+use notes_core::config::Config;
 use notes_core::links::LinkKind;
 
 use crate::code::LineColors;
@@ -21,7 +25,6 @@ use crate::media::{Media, PictureState};
 use crate::theme::{self, color};
 
 pub const LINE_HEIGHT: f32 = 1.55;
-const HEADING_SCALE: [f32; 7] = [1., 1.6, 1.4, 1.25, 1.15, 1.1, 1.05];
 const TAB_WIDTH: f32 = 4.;
 /// Formulas look small next to a sans-serif font in the same size.
 const MATH_SCALE: f32 = 1.15;
@@ -32,6 +35,51 @@ pub struct Fonts {
     pub text: SharedString,
     pub code: SharedString,
     pub size: f32,
+    pub look: Look,
+}
+
+/// Colors and sizes that can be chosen; no color is the one of the theme.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    /// Size next to the text and color by the level.
+    pub headings: [(f32, Option<u32>); 6],
+    pub bold: Option<u32>,
+    pub italic: Option<u32>,
+    pub text: Option<u32>,
+    pub background: Option<u32>,
+    /// Size of formulas next to the usual one.
+    pub math: f32,
+}
+
+impl Look {
+    pub fn new(config: &Config) -> Self {
+        let style = &config.style;
+        let percent = |value: u64| value.clamp(50, 400) as f32 / 100.;
+        let headings = style.headings();
+        Self {
+            headings: headings.map(|(size, color)| (percent(size), theme::named_color(color))),
+            bold: theme::named_color(&style.bold),
+            italic: theme::named_color(&style.italic),
+            text: None,
+            background: theme::named_color(&style.background),
+            math: percent(config.math.scale),
+        }
+    }
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self::new(&Config::default())
+    }
+}
+
+/// A rendered row of a table.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableRow {
+    pub aligns: Rc<[Align]>,
+    /// Without the space around the content.
+    pub widths: Rc<[u16]>,
+    pub is_header: bool,
 }
 
 /// First line of a callout drawn as a box.
@@ -63,6 +111,7 @@ pub struct Spec {
     /// Language shown in place of a hidden opening fence.
     pub label: Option<String>,
     pub colors: LineColors,
+    pub table: Option<TableRow>,
 }
 
 pub enum Content {
@@ -110,8 +159,19 @@ pub struct Below {
     pub height: Pixels,
 }
 
+/// Lines of a table around one of its rows, from the top left of the line.
+pub struct Grid {
+    pub edges: Vec<Pixels>,
+    pub top: Pixels,
+    pub bottom: Pixels,
+    pub is_header: bool,
+}
+
 pub struct LineLayout {
+    /// Never empty. A row of a table has a single one, the text is in `cells`.
     pub rows: Vec<Row>,
+    pub cells: Vec<Vec<Row>>,
+    pub grid: Option<Grid>,
     pub height: Pixels,
     /// Height of a row without images and its part above the baseline.
     pub text_height: Pixels,
@@ -132,11 +192,23 @@ impl LineLayout {
             .unwrap_or(0)
     }
 
-    pub fn row_at(&self, y: Pixels) -> usize {
-        self.rows
-            .iter()
-            .position(|row| y < row.top + row.height)
-            .unwrap_or(self.rows.len() - 1)
+    /// Rows of text: of the whole line, or of its cells.
+    pub fn parts(&self) -> impl Iterator<Item = &[Row]> {
+        let whole = self.cells.is_empty().then_some(self.rows.as_slice());
+        whole
+            .into_iter()
+            .chain(self.cells.iter().map(Vec::as_slice))
+    }
+
+    /// The row under a place and whether it is the last one there.
+    pub fn row_at(&self, x: Pixels, y: Pixels) -> (&Row, bool) {
+        let edges = self.grid.iter().flat_map(|grid| &grid.edges);
+        let column = edges.skip(1).filter(|edge| **edge <= x).count();
+        let cell = self.cells.get(column).or(self.cells.last());
+        let rows = cell.unwrap_or(&self.rows);
+        let ix = rows.iter().position(|row| y < row.top + row.height);
+        let ix = ix.unwrap_or(rows.len() - 1);
+        (&rows[ix], ix + 1 == rows.len())
     }
 
     /// Top and height of the cursor in a row, from the top of the line.
@@ -213,6 +285,8 @@ struct Builder<'a> {
     spec: &'a Spec,
     size: Pixels,
     marked: Option<Range<usize>>,
+    /// Where the laid out part of the text ends.
+    end: usize,
     space: Pixels,
     /// Part of the default row above and below the baseline.
     above: Pixels,
@@ -235,37 +309,15 @@ pub fn lay_out(
     env: &Env,
 ) -> LineLayout {
     let heading = projection.pieces.iter().map(|piece| piece.style.heading);
-    let size = px(env.fonts.size * HEADING_SCALE[heading.max().unwrap_or(0) as usize]);
+    let heading = heading.max().unwrap_or(0) as usize;
+    let headings = &env.fonts.look.headings;
+    let scale = heading.checked_sub(1).map_or(1., |ix| headings[ix].0);
     let left = px(spec.left as f32);
-    let mut builder = Builder {
-        env,
-        text,
-        spec,
-        size,
-        marked,
-        space: px(0.),
-        above: px(0.),
-        below: px(0.),
-        max: env.width.map_or(Pixels::MAX, |w| w - px(spec.right as f32)),
-        rows: Vec::new(),
-        row: Row {
-            source: 0..text.len(),
-            fragments: Vec::new(),
-            top: px(0.),
-            height: px(0.),
-            baseline: px(0.),
-            left,
-        },
-        x: left,
-        indent: left,
-        y: px(spec.above as f32),
-        pending: false,
-    };
-    let strut = builder.shape_text("x", &Style::default(), None);
-    let height = builder.snap(size * LINE_HEIGHT);
-    builder.above = ((height - strut.ascent - strut.descent) / 2. + strut.ascent).round();
-    builder.below = height - builder.above;
-    builder.space = strut.width;
+    let max = env.width.map_or(Pixels::MAX, |w| w - px(spec.right as f32));
+    let size = px(env.fonts.size * scale);
+    let mut builder = Builder::new(text, spec, env, 0..text.len(), left..max, size);
+    builder.marked = marked;
+    let height = builder.above + builder.below;
 
     let fence = matches!(spec.role, Role::FenceOpen | Role::FenceClose);
     let mut below = None;
@@ -301,10 +353,178 @@ pub fn lay_out(
         below,
         pending: builder.pending,
         rows: builder.rows,
+        cells: Vec::new(),
+        grid: None,
     }
 }
 
-impl Builder<'_> {
+/// Space around the content of a cell.
+pub const CELL_SIDE: f32 = 10.;
+const CELL_ABOVE: f32 = 4.;
+
+/// Cells as `markdown::preview::project_cells` returns them.
+type Cells = Vec<(Range<usize>, Projection)>;
+
+pub fn lay_out_table(
+    text: &str,
+    cells: Cells,
+    spec: &Spec,
+    table: &TableRow,
+    env: &Env,
+) -> LineLayout {
+    let size = px(env.fonts.size);
+    let top = px(spec.above as f32);
+    let mut edges = vec![px(spec.left as f32)];
+    let mut rows = Vec::new();
+    let mut links = Vec::new();
+    let (mut bottom, mut pending) = (top, false);
+    let mut cells = cells.into_iter();
+    for (width, align) in table.widths.iter().zip(&*table.aligns) {
+        let end = || (text.len()..text.len(), Projection::default());
+        let (range, projection) = cells.next().unwrap_or_else(end);
+        let left = edges[edges.len() - 1] + px(CELL_SIDE);
+        let right = left + px(*width as f32);
+        let mut builder = Builder::new(text, spec, env, range, left..right, size);
+        builder.y = top + px(CELL_ABOVE);
+        builder.cell(&projection.pieces);
+        bottom = bottom.max(builder.y + px(CELL_ABOVE));
+        pending |= builder.pending;
+        for row in &mut builder.rows {
+            let used = row.fragments.last().map_or(left, |f| f.x + f.width);
+            let free = (right - used).max(px(0.));
+            let shift = match align {
+                Align::Left => px(0.),
+                Align::Center => free / 2.,
+                Align::Right => free,
+            };
+            row.left += shift;
+            row.fragments.iter_mut().for_each(|f| f.x += shift);
+        }
+        rows.push(builder.rows);
+        links.extend(projection.links);
+        edges.push(right + px(CELL_SIDE));
+    }
+    let strut = Builder::new(text, spec, env, 0..0, px(0.)..px(1.), size);
+    LineLayout {
+        rows: vec![Row {
+            source: 0..text.len(),
+            fragments: Vec::new(),
+            top,
+            height: bottom - top,
+            baseline: px(CELL_ABOVE) + strut.above,
+            left: edges[0],
+        }],
+        cells: rows,
+        height: bottom + px(spec.below as f32),
+        text_height: strut.above + strut.below,
+        text_baseline: strut.above,
+        grid: Some(Grid {
+            edges,
+            top,
+            bottom,
+            is_header: table.is_header,
+        }),
+        links,
+        title: None,
+        below: None,
+        pending,
+    }
+}
+
+/// Widths of columns for the given rows. Wide ones are narrowed so that the
+/// table fits, but words stay whole as long as possible.
+pub fn column_widths<'a>(
+    rows: impl Iterator<Item = (&'a str, Cells)>,
+    count: usize,
+    available: Pixels,
+    env: &Env,
+) -> Vec<u16> {
+    let spec = Spec::default();
+    let mut widths = vec![(16_f32, 16_f32); count];
+    let room = (f32::from(available) - 2. * CELL_SIDE * count as f32).max(count as f32 * 16.);
+    for (text, cells) in rows {
+        for ((range, projection), (widest, word)) in cells.into_iter().zip(&mut widths) {
+            let size = px(env.fonts.size);
+            let mut builder = Builder::new(text, &spec, env, range, px(0.)..px(room), size);
+            builder.cell(&projection.pieces);
+            for row in &builder.rows {
+                for fragment in &row.fragments {
+                    *word = word.max(fragment.width.into());
+                    *widest = widest.max((fragment.x + fragment.width).into());
+                }
+            }
+        }
+    }
+    let wanted = |(widest, _): &(f32, f32)| widest.ceil() + 1.;
+    let total: f32 = widths.iter().map(wanted).sum();
+    if total <= room {
+        return widths.iter().map(|w| wanted(w) as u16).collect();
+    }
+    // A single long word does not push the others away.
+    let limit = (room / count as f32).max(room / 3.);
+    let least = |(_, word): &(f32, f32)| (word.ceil() + 1.).min(limit);
+    let smallest: f32 = widths.iter().map(least).sum();
+    let share = |width: &(f32, f32)| {
+        if smallest >= room {
+            least(width) * room / smallest
+        } else {
+            let rest = (room - smallest) / (total - smallest);
+            least(width) + (wanted(width) - least(width)) * rest
+        }
+    };
+    widths.iter().map(|w| share(w) as u16).collect()
+}
+
+impl<'a> Builder<'a> {
+    /// Text goes from the start of `room` to its end.
+    fn new(
+        text: &'a str,
+        spec: &'a Spec,
+        env: &'a Env<'a>,
+        source: Range<usize>,
+        room: Range<Pixels>,
+        size: Pixels,
+    ) -> Self {
+        let mut builder = Self {
+            env,
+            text,
+            spec,
+            size,
+            marked: None,
+            end: source.end,
+            space: px(0.),
+            above: px(0.),
+            below: px(0.),
+            max: room.end,
+            rows: Vec::new(),
+            row: Row {
+                source,
+                fragments: Vec::new(),
+                top: px(0.),
+                height: px(0.),
+                baseline: px(0.),
+                left: room.start,
+            },
+            x: room.start,
+            indent: room.start,
+            y: px(spec.above as f32),
+            pending: false,
+        };
+        let strut = builder.shape_text("x", &Style::default(), None);
+        let height = builder.snap(size * LINE_HEIGHT);
+        builder.above = ((height - strut.ascent - strut.descent) / 2. + strut.ascent).round();
+        builder.below = height - builder.above;
+        builder.space = strut.width;
+        builder
+    }
+
+    fn cell(&mut self, pieces: &[Piece]) {
+        for piece in pieces {
+            self.piece(piece);
+        }
+        self.finish_row();
+    }
+
     fn scale(&self) -> f32 {
         self.env.window.scale_factor()
     }
@@ -324,6 +544,15 @@ impl Builder<'_> {
         match &self.spec.title {
             Some(title) if style.token == Token::Text => color(theme::callout(title.kind).0),
             _ if self.spec.role == Role::Code => color(theme::TEXT),
+            _ if style.token == Token::Text && !style.strike => {
+                let look = &self.env.fonts.look;
+                let level = (style.heading as usize).checked_sub(1);
+                let heading = level.and_then(|ix| look.headings[ix].1);
+                let bold = look.bold.filter(|_| style.bold);
+                let italic = look.italic.filter(|_| style.italic);
+                let chosen = heading.or(bold).or(italic).or(look.text);
+                color(chosen.unwrap_or(theme::TEXT))
+            }
             _ => theme::syntax(style),
         }
     }
@@ -428,8 +657,11 @@ impl Builder<'_> {
                 self.replaced(source, width, Content::Rule);
             }
             Kind::Math { latex, display } => {
-                let latex = &self.text[latex.clone()];
-                match self.formula(latex, *display) {
+                if !display && self.long_formula(&source, latex.clone()) {
+                    return;
+                }
+                let latex = self.latex(latex.clone());
+                match self.formula(&latex, *display) {
                     Some(formula) => {
                         let alone = (self.row.fragments.is_empty() && self.rows.is_empty())
                             && self.text[source.end..].trim().is_empty();
@@ -450,14 +682,65 @@ impl Builder<'_> {
         px(device as f32 / self.scale())
     }
 
-    /// Too wide formulas are made smaller.
-    fn formula(&self, latex: &str, display: bool) -> Option<Formula> {
-        let em = f32::from(self.size) * MATH_SCALE * self.scale();
+    /// Pipes in tables are written with a backslash.
+    fn latex(&self, range: Range<usize>) -> Cow<'a, str> {
+        let latex = &self.text[range];
+        match &self.spec.table {
+            Some(_) => latex.replace("\\|", "|").into(),
+            None => latex.into(),
+        }
+    }
+
+    fn full_formula(&self, latex: &str, display: bool) -> Option<(Formula, f32, Hsla)> {
+        let em = f32::from(self.size) * MATH_SCALE * self.env.fonts.look.math * self.scale();
         let color = match &self.spec.title {
             Some(_) => self.color(&Style::default()),
             None => color(theme::TEXT),
         };
         let formula = self.env.media.formula(latex, em, display, color).ok()?;
+        Some((formula, em, color))
+    }
+
+    /// Divides a formula wider than a whole row after its signs, so that it
+    /// stays as big as the others.
+    fn long_formula(&mut self, source: &Range<usize>, range: Range<usize>) -> bool {
+        let latex = &self.text[range.clone()];
+        let room = self.max - self.indent;
+        let whole = self.full_formula(&self.latex(range.clone()), false);
+        if whole.is_none_or(|(formula, ..)| self.logical(formula.width) <= room) {
+            return false;
+        }
+        let ends = breaks(latex);
+        if ends.is_empty() {
+            return false;
+        }
+        let mut parts = Vec::new();
+        let (mut from, mut at) = (range.start, source.start);
+        for end in ends.iter().map(|end| range.start + end) {
+            // The empty group keeps the space behind the sign.
+            let latex = format!("{}{{}}", self.latex(from..end));
+            parts.push((at..end, self.formula(&latex, false)));
+            (from, at) = (end, end);
+        }
+        let last = self.formula(&self.latex(from..range.end), false);
+        parts.push((at..source.end, last));
+        if parts.iter().any(|(_, formula)| formula.is_none()) {
+            return false;
+        }
+        for (ix, (source, formula)) in parts.into_iter().enumerate() {
+            let Some(formula) = formula else { continue };
+            let is_over = self.x + self.logical(formula.width) > self.max;
+            if ix > 0 && is_over && self.x > self.indent {
+                self.break_row(source.start);
+            }
+            self.image(source, &formula);
+        }
+        true
+    }
+
+    /// Too wide formulas are made smaller.
+    fn formula(&self, latex: &str, display: bool) -> Option<Formula> {
+        let (formula, em, color) = self.full_formula(latex, display)?;
         let available = f32::from(self.max - self.indent) * self.scale();
         let ratio = available / formula.width as f32;
         if ratio >= 1. {
@@ -660,7 +943,7 @@ impl Builder<'_> {
     fn break_row(&mut self, at: usize) {
         self.row.source.end = at;
         self.finish_row();
-        self.row.source = at..self.text.len();
+        self.row.source = at..self.end;
         self.x = self.indent;
         self.row.left = self.indent;
     }
@@ -681,7 +964,7 @@ impl Builder<'_> {
 
     fn push_row(&mut self, height: Pixels, baseline: Pixels) {
         let next = Row {
-            source: self.text.len()..self.text.len(),
+            source: self.end..self.end,
             fragments: Vec::new(),
             top: px(0.),
             height: px(0.),

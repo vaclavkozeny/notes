@@ -3,20 +3,22 @@
 use std::collections::HashSet;
 
 use drawing::element::Kind;
-use drawing::geometry::{Point, Rect, point};
+use drawing::geometry::{Point, Rect, point, segment_distance};
 use drawing::scene::{End, Scene};
 use gpui::{
     Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     ScrollEvent, Window, px,
 };
 
-use super::{Canvas, CanvasEvent, Drag, Handle, Tool, measure};
+use super::{Canvas, CanvasEvent, Drag, Handle, Knob, Tool, measure};
 
 /// Reach of the mouse in pixels of the screen.
 const TOLERANCE: f64 = 6.;
 /// Shorter drags are only shaky clicks.
 const SHORTEST: f64 = 4.;
 const SMALLEST: f64 = 8.;
+/// Shorter parts of a line have no place for a knob between the points.
+const BENDABLE: f64 = 36.;
 
 /// Angle steps while Shift is held.
 fn straight(from: Point, to: Point) -> Point {
@@ -24,6 +26,30 @@ fn straight(from: Point, to: Point) -> Point {
     let d = to - from;
     let angle = (d.y.atan2(d.x) / step).round() * step;
     from + point(angle.cos(), angle.sin()) * d.length()
+}
+
+/// The nearest place with a right angle or straight above or beside one of the
+/// neighbors, while Shift is held.
+fn aligned(to: Point, neighbors: [Point; 2]) -> Point {
+    let nearest = |value: f64, [a, b]: [f64; 2]| {
+        if (a - value).abs() <= (b - value).abs() {
+            a
+        } else {
+            b
+        }
+    };
+    let x = nearest(to.x, neighbors.map(|p| p.x));
+    let y = nearest(to.y, neighbors.map(|p| p.y));
+    let corner = point(x, y);
+    // Between two points in one row there is no corner.
+    if neighbors.iter().any(|p| p.distance(corner) < 1.) {
+        return if (to.x - x).abs() < (to.y - y).abs() {
+            point(x, to.y)
+        } else {
+            point(to.x, y)
+        };
+    }
+    corner
 }
 
 /// The same sides while Shift is held.
@@ -117,17 +143,59 @@ impl Canvas {
             .find(|handle| handle.place(rect).distance(at) <= reach)
     }
 
-    fn end_at(&self, at: Point) -> Option<(String, End)> {
-        let line = self.single_line()?;
+    /// What can be dragged on the selected line, the most important first.
+    pub(super) fn knobs(&self) -> Vec<(Knob, Point)> {
+        let Some(line) = self.single_line().filter(|line| line.is_editable()) else {
+            return Vec::new();
+        };
         let path = line.path();
+        let (inner, middles) = line.bends();
+        let mut knobs = vec![
+            (Knob::End(End::End), path[path.len() - 1]),
+            (Knob::End(End::Start), path[0]),
+        ];
+        let mut ends = vec![path[0]];
+        ends.extend(&inner);
+        ends.push(path[path.len() - 1]);
+        knobs.extend((1..).zip(inner).map(|(ix, p)| (Knob::Point(ix), p)));
+        let middles = middles.into_iter().enumerate();
+        let middles =
+            middles.filter(|(ix, _)| ends[*ix].distance(ends[ix + 1]) * self.zoom >= BENDABLE);
+        knobs.extend(middles.map(|(ix, p)| (Knob::Middle(ix), p)));
+        knobs
+    }
+
+    fn knob_at(&self, at: Point) -> Option<(String, Knob)> {
         let reach = (TOLERANCE + 3.) / self.zoom;
-        let is_near = |p: Option<&Point>| p.is_some_and(|p| p.distance(at) <= reach);
-        if is_near(path.last()) {
-            Some((line.id.clone(), End::End))
-        } else if is_near(path.first()) {
-            Some((line.id.clone(), End::Start))
-        } else {
-            None
+        let mut knobs = self.knobs().into_iter();
+        let (knob, _) = knobs.find(|(_, place)| place.distance(at) <= reach)?;
+        Some((self.single_line()?.id.clone(), knob))
+    }
+
+    /// Points before and after the dragged one.
+    fn neighbors(&self, id: &str, knob: Knob) -> Option<[Point; 2]> {
+        let points = &self.scene.get(id)?.points;
+        let (before, after) = match knob {
+            Knob::End(_) => return None,
+            Knob::Point(ix) => (ix.checked_sub(1)?, ix + 1),
+            Knob::Middle(ix) => (ix, ix + 1),
+        };
+        Some([*points.get(before)?, *points.get(after)?])
+    }
+
+    /// A point dragged onto the line between its neighbors is not needed.
+    fn straighten(&mut self, id: &str, knob: Knob) {
+        let ix = match knob {
+            Knob::End(_) => return,
+            Knob::Point(ix) => ix,
+            Knob::Middle(ix) => ix + 1,
+        };
+        let place = self.scene.get(id).and_then(|line| line.points.get(ix));
+        if let Some(place) = place.copied()
+            && let Some([a, b]) = self.neighbors(id, Knob::Point(ix))
+            && segment_distance(place, a, b) * self.zoom < SHORTEST
+        {
+            self.scene.remove_point(id, ix);
         }
     }
 
@@ -147,7 +215,7 @@ impl Canvas {
             return handle.cursor();
         }
         let at = self.to_scene(position);
-        if self.end_at(at).is_some() {
+        if self.knob_at(at).is_some() {
             return CursorStyle::PointingHand;
         }
         if let Some(handle) = self.handle_at(at) {
@@ -208,10 +276,15 @@ impl Canvas {
     }
 
     fn press(&mut self, at: Point, is_adding: bool) {
-        if let Some((id, end)) = self.end_at(at) {
+        if let Some((id, knob)) = self.knob_at(at) {
             self.scene.begin();
             let start = self.scene.snapshot();
-            self.drag = Some(Drag::LineEnd { id, end, start });
+            self.drag = Some(Drag::Knob {
+                id,
+                knob,
+                start,
+                has_moved: false,
+            });
             return;
         }
         if let Some(handle) = self.handle_at(at)
@@ -262,6 +335,9 @@ impl Canvas {
     }
 
     fn double_click(&mut self, at: Point, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, Knob::Point(ix))) = self.knob_at(at) {
+            return self.change(cx, |this| this.scene.remove_point(&id, ix));
+        }
         let hit = self.scene.hit(at, TOLERANCE / self.zoom).cloned();
         match hit {
             Some(element) if element.kind == Kind::Text => {
@@ -349,11 +425,29 @@ impl Canvas {
                 self.scene.restore(start);
                 self.scene.resize(&self.selected, *rect, to, &measure);
             }
-            Drag::LineEnd { id, end, start } => {
+            Drag::Knob {
+                id,
+                knob,
+                start,
+                has_moved,
+            } => {
                 self.scene.restore(start);
-                let to = self.line_end(id, *end, at, shift);
-                self.target = self.target_at(to, is_free);
-                self.scene.set_end(id, *end, to, self.target.as_deref());
+                let neighbors = self.neighbors(id, *knob);
+                let place = self.on_grid(at);
+                let place = match neighbors {
+                    Some(neighbors) if shift => aligned(place, neighbors),
+                    _ => place,
+                };
+                *has_moved = true;
+                match *knob {
+                    Knob::End(end) => {
+                        let to = self.line_end(id, end, at, shift);
+                        self.target = self.target_at(to, is_free);
+                        self.scene.set_end(id, end, to, self.target.as_deref());
+                    }
+                    Knob::Point(ix) => self.scene.move_point(id, ix, place),
+                    Knob::Middle(ix) => self.scene.insert_point(id, ix, place),
+                }
             }
             Drag::Create { from, to } => {
                 *to = self.created(*from, at, shift);
@@ -439,9 +533,23 @@ impl Canvas {
                     self.changed(cx);
                 }
             }
-            Drag::Resize { .. } | Drag::LineEnd { .. } => {
+            Drag::Resize { .. } => {
                 self.scene.commit();
                 self.changed(cx);
+            }
+            Drag::Knob {
+                id,
+                knob,
+                has_moved,
+                ..
+            } => {
+                if has_moved {
+                    self.straighten(&id, knob);
+                }
+                self.scene.commit();
+                if has_moved {
+                    self.changed(cx);
+                }
             }
         }
         cx.notify();
@@ -469,7 +577,7 @@ impl Canvas {
         self.target = None;
         match self.drag.take() {
             Some(
-                Drag::Move { start, .. } | Drag::Resize { start, .. } | Drag::LineEnd { start, .. },
+                Drag::Move { start, .. } | Drag::Resize { start, .. } | Drag::Knob { start, .. },
             ) => {
                 self.scene.restore(&start);
                 self.scene.commit();

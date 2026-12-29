@@ -25,6 +25,7 @@ fn open(
         text: "Inter".into(),
         code: "JetBrains Mono".into(),
         size: 13.,
+        look: Default::default(),
     };
     let (planner, cx) = cx.add_window_view(|_, cx| Planner::new(fonts, cx));
     let events = Events::default();

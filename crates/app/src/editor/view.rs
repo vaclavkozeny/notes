@@ -6,11 +6,11 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui::{Context, Pixels, Point, px};
+use gpui::{Context, Pixels, Point, Window, px};
 use markdown::blocks::{self, Block, BlockKind, Blocks, Callout, Role};
-use markdown::preview::{Target, View};
+use markdown::preview::{self, Target, View};
 
-use super::layout::{Content, Spec, Title};
+use super::layout::{Content, Env, Spec, TableRow, Title, column_widths};
 use super::{Editor, VisibleLine};
 use crate::code::{self, LineColors};
 use crate::media;
@@ -20,6 +20,9 @@ const BOX_SIDE: u16 = 14;
 const BOX_ABOVE: u16 = 8;
 /// Room for the icon of a callout.
 const ICON: u16 = 24;
+const TABLE_ABOVE: u16 = 6;
+/// More rows do not decide about widths of columns.
+const MEASURED_ROWS: usize = 300;
 
 /// Identifies a callout while the text around it changes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -79,6 +82,23 @@ pub struct CodeCache {
     hashes: HashMap<usize, u64>,
 }
 
+/// Widths of columns.
+#[derive(Default)]
+pub struct TableCache {
+    /// By the block, valid for the current text.
+    pub current: HashMap<usize, Rc<[u16]>>,
+    /// By the content.
+    known: HashMap<u64, Rc<[u16]>>,
+}
+
+impl TableCache {
+    /// Everything has to be measured again.
+    pub fn clear(&mut self) {
+        self.current.clear();
+        self.known.clear();
+    }
+}
+
 impl CodeCache {
     pub fn text_changed(&mut self) {
         self.hashes.clear();
@@ -123,6 +143,7 @@ impl Editor {
             });
             self.blocks = Blocks::parse(lines);
             self.code.text_changed();
+            self.tables.current.clear();
         }
     }
 
@@ -220,6 +241,24 @@ impl Editor {
                         spec.label = Some(blocks::language(content).to_owned());
                     }
                 }
+                BlockKind::Table(aligns) if rendered => {
+                    if first {
+                        spec.above += TABLE_ABOVE;
+                    }
+                    if last {
+                        spec.below += TABLE_ABOVE;
+                    }
+                    // The line with dashes.
+                    if line == block.lines.start + 1 {
+                        spec.collapsed = true;
+                    } else {
+                        spec.table = Some(TableRow {
+                            aligns: aligns.as_slice().into(),
+                            widths: Rc::default(),
+                            is_header: first,
+                        });
+                    }
+                }
                 BlockKind::Math { complete: true } if self.live => {
                     if rendered && !first {
                         spec.collapsed = true;
@@ -236,6 +275,59 @@ impl Editor {
             }
         }
         spec
+    }
+
+    /// Widths of columns of the table that `line` belongs to.
+    pub(super) fn table_widths(&mut self, line: usize, spec: &Spec, window: &Window) -> Rc<[u16]> {
+        let Some(ix) = self.blocks.lines[line].block else {
+            return Rc::default();
+        };
+        if let Some(widths) = self.tables.current.get(&ix) {
+            return widths.clone();
+        }
+        let block = &self.blocks.blocks[ix];
+        let BlockKind::Table(aligns) = &block.kind else {
+            return Rc::default();
+        };
+        let sides = px((spec.left + spec.right) as f32) + super::RIGHT_MARGIN;
+        let available = self.bounds.size.width - sides;
+        let rows = block
+            .lines
+            .clone()
+            .filter(|line| *line != block.lines.start + 1);
+        let rows = rows.take(MEASURED_ROWS);
+        let mut hasher = DefaultHasher::new();
+        (f32::from(available).to_bits(), aligns).hash(&mut hasher);
+        for line in rows.clone() {
+            (self.blocks.lines[line].prefix, self.buffer.line(line)).hash(&mut hasher);
+        }
+        let hash = hasher.finish();
+        let known = self.tables.known.get(&hash).cloned();
+        let widths = known.unwrap_or_else(|| {
+            let view = View {
+                live: true,
+                ..View::default()
+            };
+            let cells = rows.map(|line| {
+                let (text, prefix) = (self.buffer.line(line), self.blocks.lines[line].prefix);
+                let is_header = line == block.lines.start;
+                (text, preview::project_cells(text, prefix, &view, is_header))
+            });
+            let env = Env {
+                fonts: &self.fonts,
+                media: &self.media,
+                source: &self.path,
+                width: None,
+                window,
+            };
+            column_widths(cells, aligns.len(), available, &env).into()
+        });
+        if self.tables.known.len() > 100 {
+            self.tables.known.clear();
+        }
+        self.tables.known.insert(hash, widths.clone());
+        self.tables.current.insert(ix, widths.clone());
+        widths
     }
 
     // Code blocks.
@@ -404,7 +496,7 @@ impl Editor {
             let block = self.blocks.lines[line.line].block?;
             return Some(Hit::Fold(self.fold_key(block), *folded));
         }
-        let row = &line.layout.rows[line.layout.row_at(local.y - line.y)];
+        let (row, _) = line.layout.row_at(local.x, local.y - line.y);
         let fragment = row.fragment_at(local.x)?;
         let text = self.buffer.line(line.line);
         if let Content::Checkbox(_) = fragment.content {

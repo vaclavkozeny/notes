@@ -42,6 +42,18 @@ pub fn folder_color(name: &str) -> Option<u32> {
     found.map(|(_, value)| *value)
 }
 
+/// Drawings are on white paper.
+pub const PAPER: u32 = 0xffffff;
+pub const INK: u32 = 0x1e1e1e;
+pub const PAPER_DOTS: u32 = 0xd0cede;
+/// Frames and handles on the paper.
+pub const PAPER_ACCENT: u32 = 0x7c5cbf;
+
+/// Color from the settings, or the one of the theme.
+pub fn chosen(name: &str, default: u32) -> u32 {
+    named_color(name).unwrap_or(default)
+}
+
 /// Name of a folder color or `#rrggbb`.
 pub fn named_color(name: &str) -> Option<u32> {
     let hex = || {

@@ -16,6 +16,7 @@ fn open<'a>(raw: &str, cx: &'a mut TestAppContext) -> (Entity<Canvas>, &'a mut V
         text: "Inter".into(),
         code: "JetBrains Mono".into(),
         size: 13.,
+        look: Default::default(),
     };
     let scene = Scene::parse(raw).unwrap();
     let (canvas, cx) = cx.add_window_view(|_, cx| Canvas::new(scene, fonts, cx));
@@ -104,6 +105,56 @@ fn draw_connect_write_and_undo(cx: &mut TestAppContext) {
     }
     cx.simulate_keystrokes("ctrl-y ctrl-y");
     assert_eq!(count(cx), 2);
+}
+
+#[gpui::test]
+fn lines_bend_by_their_middles(cx: &mut TestAppContext) {
+    let (canvas, cx) = open(&empty_file(), cx);
+    let none = Modifiers::none();
+    canvas.update(cx, |c, cx| c.set_style(Change::Round(false), cx));
+    cx.simulate_keystrokes("a");
+    drag(cx, (100., 200.), (400., 200.), none);
+    let points = |cx: &mut VisualTestContext| {
+        canvas.read_with(cx, |c, _| {
+            let line = c.scene.elements().next().unwrap();
+            let from = line.points[0];
+            let points = line.points.iter().map(|p| *p - from);
+            points
+                .map(|p| (p.x.round(), p.y.round()))
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(points(cx), [(0., 0.), (300., 0.)]);
+    drag(cx, (250., 200.), (250., 300.), none);
+    assert_eq!(points(cx), [(0., 0.), (150., 100.), (300., 0.)]);
+    // Shift makes a right angle.
+    drag(cx, (250., 300.), (390., 290.), Modifiers::shift());
+    assert_eq!(points(cx).len(), 3);
+    cx.simulate_keystrokes("ctrl-z");
+    drag(cx, (175., 250.), (110., 300.), Modifiers::shift());
+    assert_eq!(points(cx), [(0., 0.), (0., 100.), (150., 100.), (300., 0.)]);
+    // A click does not change anything, a double click removes the point.
+    drag(cx, (250., 300.), (250., 300.), none);
+    assert_eq!(points(cx).len(), 4);
+    double_click(cx, 250., 300.);
+    assert_eq!(points(cx), [(0., 0.), (0., 100.), (300., 0.)]);
+    // Straightened by hand.
+    drag(cx, (100., 300.), (200., 201.), none);
+    assert_eq!(points(cx), [(0., 0.), (300., 0.)]);
+    cx.simulate_keystrokes("ctrl-z ctrl-z");
+    assert_eq!(points(cx).len(), 4);
+    // Curves are bent by places on the curve.
+    canvas.update(cx, |c, cx| c.set_style(Change::Round(true), cx));
+    let knobs = canvas.read_with(cx, |c, _| {
+        let knobs = c.knobs().into_iter();
+        knobs
+            .map(|(knob, p)| (knob, c.to_screen(p)))
+            .collect::<Vec<_>>()
+    });
+    let (_, middle) = knobs.iter().find(|(k, _)| *k == Knob::Middle(2)).unwrap();
+    let from = (f32::from(middle.x), f32::from(middle.y));
+    drag(cx, from, (from.0 + 40., from.1 + 60.), none);
+    assert_eq!(points(cx).len(), 5);
 }
 
 #[gpui::test]

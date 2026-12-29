@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use crate::blocks::Role;
 use crate::list;
+use crate::table;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Token {
@@ -156,6 +157,32 @@ pub fn project(line: &str, role: Role, prefix: usize, view: &View) -> Projection
         Role::Text => painter.text_line(prefix),
     }
     painter.out
+}
+
+/// Cells of a table row: the shown part of the source and how it looks.
+pub fn project_cells(
+    line: &str,
+    prefix: usize,
+    view: &View,
+    is_header: bool,
+) -> Vec<(Range<usize>, Projection)> {
+    let cells = table::cells(line, prefix).into_iter();
+    cells
+        .map(|cell| {
+            let range = cell.content;
+            let mut painter = Painter {
+                line,
+                view,
+                out: Projection::default(),
+            };
+            let base = Style {
+                bold: is_header,
+                ..Style::default()
+            };
+            painter.inline(range.clone(), base);
+            (range, painter.out)
+        })
+        .collect()
 }
 
 struct Painter<'a> {
@@ -396,7 +423,9 @@ impl Painter<'_> {
         let whole = at..at + open + content_len + 2;
         let inner = at + open..whole.end - 2;
         let target_len = content.find('|').unwrap_or(content.len());
-        let target = inner.start..inner.start + target_len;
+        // In tables the pipe has a backslash before it.
+        let name = content[..target_len].trim_end_matches('\\');
+        let target = inner.start..inner.start + name.len();
         self.push(plain..at, base, Kind::Text);
         let revealed = self.view.reveals(&whole);
         let name = &self.line[target.clone()];
@@ -417,7 +446,7 @@ impl Painter<'_> {
         }
         // Only the text after `|` is shown.
         let shown = if target_len + 1 < content.len() && !revealed {
-            target.end + 1
+            inner.start + target_len + 1
         } else {
             inner.start
         };

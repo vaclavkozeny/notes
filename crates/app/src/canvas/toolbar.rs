@@ -115,8 +115,10 @@ impl Canvas {
             let dot = div()
                 .size(px(14.))
                 .rounded_full()
-                .border_2()
-                .border_color(parsed.map_or(color(theme::MUTED), to_color));
+                // Dark ink would not be visible on the toolbar.
+                .border_1()
+                .border_color(color(theme::SUBTLE))
+                .bg(parsed.map_or(color(theme::MUTED), to_color));
             let button = button(format!("stroke-{value}"), parsed == stroke).child(dot);
             items.push(apply(button, Change::Stroke(value.into()), cx));
         }
@@ -153,6 +155,10 @@ impl Canvas {
             let button = button(name, dash == value).child(line);
             items.push(apply(button, Change::Dash(value.into()), cx));
         }
+        let is_round = first.map_or(self.style.is_round, |e| e.is_round && !e.elbowed);
+        let tint = if is_round { theme::TEXT } else { theme::SUBTLE };
+        let round = button("round", is_round).child(icon("spline", 15., color(tint)));
+        items.push(apply(round, Change::Round(!is_round), cx));
         items.push(separator().into_any_element());
         for (value, name) in SIZES {
             let button = button(name, size == value).child(name);

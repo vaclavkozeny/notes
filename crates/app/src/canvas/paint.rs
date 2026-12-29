@@ -10,7 +10,7 @@ use gpui::{
     PathBuilder, Pixels, SharedString, Styled, Window, canvas, div, fill, prelude::*, px,
 };
 
-use super::{Canvas, Drag, Tool, font, text_run};
+use super::{Canvas, Drag, Knob, Tool, font, text_run};
 use crate::editor::Fonts;
 use crate::theme::{self, color};
 
@@ -31,14 +31,16 @@ struct Picture {
     frame: Option<(Rect, bool)>,
     /// Frames of the selected elements.
     selected: Vec<Vec<Point>>,
-    ends: Vec<Point>,
+    /// Points of the selected line.
+    points: Vec<Point>,
+    /// Places where it can be bent.
+    middles: Vec<Point>,
     marquee: Option<Rect>,
     grid: Option<f64>,
 }
 
 pub(super) fn to_color(c: Rgba) -> Hsla {
-    let [r, g, b, a] = figure::dark(c);
-    gpui::rgba(u32::from_be_bytes([r, g, b, a])).into()
+    gpui::rgba(u32::from_be_bytes(c)).into()
 }
 
 impl Picture {
@@ -142,7 +144,7 @@ impl Picture {
             while x < self.origin.x + w {
                 let place = self.place(area, point(x, y));
                 let dot = Bounds::centered_at(place, gpui::size(px(1.5), px(1.5)));
-                window.paint_quad(fill(dot, color(theme::HIGHLIGHT)));
+                window.paint_quad(fill(dot, color(theme::PAPER_DOTS)));
                 x += step;
             }
             y += step;
@@ -153,7 +155,7 @@ impl Picture {
         if let Some(step) = self.grid {
             self.dots(area, step, window);
         }
-        let accent = color(theme::IRIS);
+        let accent = color(theme::PAPER_ACCENT);
         for element in &self.elements {
             let around = self.rect(area, element.bounds().grown(30.));
             if around.intersects(&area) {
@@ -164,7 +166,7 @@ impl Picture {
             for mut stroke in figure::strokes(target) {
                 stroke.fill = None;
                 let path = PathBuilder::stroke(px(6.));
-                let glow = theme::with_alpha(theme::IRIS, 0.45);
+                let glow = theme::with_alpha(theme::PAPER_ACCENT, 0.35);
                 self.line(area, &stroke.points, true, path, glow, window);
             }
         }
@@ -178,7 +180,7 @@ impl Picture {
                 outline,
                 true,
                 thin,
-                theme::with_alpha(theme::IRIS, 0.6),
+                theme::with_alpha(theme::PAPER_ACCENT, 0.7),
                 window,
             );
         }
@@ -186,7 +188,7 @@ impl Picture {
             let square = Bounds::centered_at(self.place(area, p), gpui::size(px(9.), px(9.)));
             window.paint_quad(fill(square, accent).corner_radii(px(2.)));
             let inner = square.inset(px(1.5));
-            window.paint_quad(fill(inner, color(theme::BASE)).corner_radii(px(1.)));
+            window.paint_quad(fill(inner, color(theme::PAPER)).corner_radii(px(1.)));
         };
         if let Some((rect, true)) = self.frame {
             let rect = rect.grown(4. / self.zoom);
@@ -194,12 +196,19 @@ impl Picture {
                 knob(handle.place(rect), window);
             }
         }
-        for end in &self.ends {
-            knob(*end, window);
+        for middle in &self.middles {
+            let place = self.place(area, *middle);
+            let circle = Bounds::centered_at(place, gpui::size(px(8.), px(8.)));
+            window.paint_quad(fill(circle, color(theme::PAPER)).corner_radii(px(4.)));
+            let light = theme::with_alpha(theme::PAPER_ACCENT, 0.55);
+            window.paint_quad(fill(circle, light).corner_radii(px(4.)));
+        }
+        for p in &self.points {
+            knob(*p, window);
         }
         if let Some(marquee) = self.marquee {
             let bounds = self.rect(area, marquee);
-            window.paint_quad(fill(bounds, theme::with_alpha(theme::IRIS, 0.12)));
+            window.paint_quad(fill(bounds, theme::with_alpha(theme::PAPER_ACCENT, 0.12)));
         }
     }
 }
@@ -221,14 +230,13 @@ impl Canvas {
             let corners = element.rect.corners();
             corners.map(|p| p.rotated(center, element.angle)).to_vec()
         });
-        let ends = self.single_line().map(|line| line.path());
-        let ends = ends.map_or(Vec::new(), |path| {
-            [path.first(), path.last()]
-                .into_iter()
-                .flatten()
-                .copied()
-                .collect()
-        });
+        let (mut points, mut middles) = (Vec::new(), Vec::new());
+        for (knob, place) in self.knobs() {
+            match knob {
+                Knob::Middle(_) => middles.push(place),
+                _ => points.push(place),
+            }
+        }
         Picture {
             origin: self.origin,
             zoom: self.zoom,
@@ -238,7 +246,8 @@ impl Canvas {
             target: self.target.as_ref().and_then(by_id),
             frame: self.frame(),
             selected: selected.collect(),
-            ends,
+            points,
+            middles,
             marquee,
             grid: self.has_grid.then(|| self.scene.grid()),
             elements,

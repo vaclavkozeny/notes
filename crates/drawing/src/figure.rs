@@ -18,22 +18,6 @@ pub struct Stroke {
     pub dash: Dash,
 }
 
-/// Colors of the dark theme of Excalidraw, which inverts the picture and turns
-/// hues back.
-pub fn dark(color: Rgba) -> Rgba {
-    let [r, g, b, a] = color;
-    let invert = |c: u8| 0.93 - c as f64 / 255. * 0.86;
-    let (r, g, b) = (invert(r), invert(g), invert(b));
-    // The CSS filter `hue-rotate(180deg)`.
-    let turned = [
-        -0.574 * r + 1.430 * g + 0.144 * b,
-        0.426 * r + 0.430 * g + 0.144 * b,
-        0.426 * r + 1.430 * g - 0.856 * b,
-    ];
-    let [r, g, b] = turned.map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
-    [r, g, b, a]
-}
-
 fn faded(color: Option<Rgba>, opacity: f64) -> Option<Rgba> {
     let [r, g, b, a] = color?;
     let a = (a as f64 * opacity.clamp(0., 1.)).round() as u8;
@@ -226,8 +210,9 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// The whole drawing as SVG with a transparent background. Texts stay texts.
-pub fn svg(scene: &Scene, is_dark: bool, font: &str) -> String {
+/// The whole drawing as SVG on a white or transparent background. Texts stay
+/// texts.
+pub fn svg(scene: &Scene, is_white: bool, font: &str) -> String {
     let margin = 10.;
     let around = scene.bounds().unwrap_or(Rect {
         x: 0.,
@@ -239,10 +224,16 @@ pub fn svg(scene: &Scene, is_dark: bool, font: &str) -> String {
     let mut out = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w:.2}" height="{h:.2}" viewBox="{x:.2} {y:.2} {w:.2} {h:.2}">"#
     );
+    if is_white {
+        let _ = write!(
+            out,
+            r##"<rect x="{x:.2}" y="{y:.2}" width="{w:.2}" height="{h:.2}" fill="#fff"/>"##
+        );
+    }
     let paint = |name: &str, color: Option<Rgba>| match color {
         None => format!(r#" {name}="none""#),
         Some(color) => {
-            let [r, g, b, a] = if is_dark { dark(color) } else { color };
+            let [r, g, b, a] = color;
             let alpha = a as f64 / 255.;
             format!(r##" {name}="#{r:02x}{g:02x}{b:02x}" {name}-opacity="{alpha:.3}""##)
         }
@@ -312,12 +303,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dark_colors_like_excalidraw() {
-        // Black ink becomes light, the light background dark.
-        let ink = dark([0x1e, 0x1e, 0x1e, 255]);
-        assert!(ink[0] > 200 && ink[0] == ink[1] && ink[1] == ink[2]);
-        assert!(dark([255, 255, 255, 255])[0] < 30);
-        let red = dark([0xe0, 0x31, 0x31, 255]);
-        assert!(red[0] > red[1] && red[0] > red[2]);
+    fn background() {
+        let scene = Scene::parse(&crate::format::empty_file()).unwrap();
+        assert!(svg(&scene, true, "Inter").contains(r##"fill="#fff""##));
+        assert!(!svg(&scene, false, "Inter").contains("rect"));
     }
 }

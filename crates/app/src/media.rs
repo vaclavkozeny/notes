@@ -338,6 +338,13 @@ fn load_svg(data: &[u8], max_width: u32) -> Result<Picture, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn drawings_are_on_white_paper() {
+        let empty = drawing::format::empty_file();
+        let picture = load_file("a.excalidraw.md", empty.as_bytes(), 64).unwrap();
+        assert_eq!(picture.image.as_bytes(0).unwrap()[..4], [255; 4]);
+    }
+
     fn load_file(name: &str, data: &[u8], width: u32) -> Result<Picture, String> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);

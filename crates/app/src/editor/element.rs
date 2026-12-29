@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use super::Editor;
-use super::layout::{Content, LINE_HEIGHT, LineLayout};
+use super::layout::{Content, Grid, LINE_HEIGHT, LineLayout};
 use super::view::{BoxKind, Hit};
 use crate::{theme, timing};
 
@@ -122,7 +122,13 @@ impl EditorElement {
                     window.paint_quad(fill(area, background).corner_radii(px(6.)));
                 }
                 BoxKind::Code => {
-                    let background = theme::color(theme::SURFACE);
+                    let mut background = theme::color(theme::SURFACE);
+                    if let Some(chosen) = self.0.read(cx).fonts.look.background {
+                        // Visible on any background.
+                        background = theme::color(chosen);
+                        let step = if background.l > 0.5 { -0.04 } else { 0.04 };
+                        background.l += step;
+                    }
                     let area = Bounds::new(origin, area);
                     window.paint_quad(fill(area, background).corner_radii(px(6.)));
                 }
@@ -137,7 +143,12 @@ impl EditorElement {
         }
         if !editor.selection.is_empty() {
             let range = editor.selection.range();
-            paint_range(editor, &range, theme::selection(), bounds, window);
+            let color = match editor.fonts.look.text {
+                // Dark text on a light background.
+                Some(_) => theme::with_alpha(theme::IRIS, 0.5),
+                None => theme::selection(),
+            };
+            paint_range(editor, &range, color, bounds, window);
         }
     }
 
@@ -158,7 +169,10 @@ impl EditorElement {
         let right = bounds.right() - super::RIGHT_MARGIN;
         for (y, layout) in lines {
             let top = origin.y + y;
-            for row in &layout.rows {
+            if let Some(grid) = &layout.grid {
+                paint_grid(grid, point(origin.x, top), window);
+            }
+            for row in layout.parts().flatten() {
                 let baseline = top + row.top + row.baseline;
                 for fragment in &row.fragments {
                     let x = origin.x + fragment.x;
@@ -302,6 +316,30 @@ impl EditorElement {
     }
 }
 
+fn paint_grid(grid: &Grid, origin: gpui::Point<Pixels>, window: &mut Window) {
+    let (Some(left), Some(right)) = (grid.edges.first(), grid.edges.last()) else {
+        return;
+    };
+    let line = theme::color(theme::HIGHLIGHT);
+    let place = |x: Pixels, y: Pixels, window: &Window| snap(origin + point(x, y), window);
+    let start = place(*left, grid.top, window);
+    let end = place(*right, grid.bottom, window);
+    if grid.is_header {
+        let area = Bounds::from_corners(start, end);
+        window.paint_quad(fill(area, theme::with_alpha(theme::HIGHLIGHT, 0.35)));
+        let area = size(end.x - start.x, px(1.));
+        window.paint_quad(fill(Bounds::new(start, area), line));
+    }
+    let bottom = point(start.x, end.y - px(1.));
+    let area = size(end.x - start.x + px(1.), px(1.));
+    window.paint_quad(fill(Bounds::new(bottom, area), line));
+    for edge in &grid.edges {
+        let top = place(*edge, grid.top, window);
+        let area = size(px(1.), end.y - start.y);
+        window.paint_quad(fill(Bounds::new(top, area), line));
+    }
+}
+
 /// Moves to a whole device pixel, so that bitmaps stay sharp.
 fn snap(place: gpui::Point<Pixels>, window: &Window) -> gpui::Point<Pixels> {
     let scale = window.scale_factor();
@@ -381,10 +419,14 @@ fn paint_range(
 ) {
     for line in &editor.visible {
         let layout = &line.layout;
-        for (ix, row) in layout.rows.iter().enumerate() {
+        let rows = layout.parts().flat_map(|rows| {
+            let count = rows.len();
+            let rows = rows.iter().enumerate();
+            rows.map(move |(ix, row)| (row, ix + 1 == count))
+        });
+        for (row, last) in rows {
             let start = line.start + row.source.start;
             let end = line.start + row.source.end;
-            let last = ix + 1 == layout.rows.len();
             if range.end <= start || range.start > end || (range.start == end && !last) {
                 continue;
             }
@@ -393,7 +435,7 @@ fn paint_range(
             }
             let from = row.x_for_offset(range.start.max(start) - line.start);
             let mut to = row.x_for_offset(range.end.min(end) - line.start);
-            if last && range.end > end {
+            if last && range.end > end && layout.grid.is_none() {
                 // Show that the line break is selected too.
                 to += px(6.);
             }

@@ -280,6 +280,21 @@ impl Element {
         }
     }
 
+    /// Places where a line can be bent: its points without the ends and
+    /// middles of what is between the points.
+    pub fn bends(&self) -> (Vec<Point>, Vec<Point>) {
+        let path = self.path();
+        let count = self.points.len().saturating_sub(1);
+        if count == 0 {
+            return Default::default();
+        }
+        // Curves have the same number of steps between all points.
+        let steps = (path.len() - 1) / count;
+        let inner = (1..count).map(|ix| path[ix * steps]);
+        let middles = (0..count).map(|ix| middle(&path[ix * steps..=(ix + 1) * steps]));
+        (inner.collect(), middles.collect())
+    }
+
     /// Middle of a line, where its label belongs.
     pub fn label_point(&self) -> Point {
         middle(&self.path())

@@ -28,7 +28,7 @@ use notes_sync::{Blocked, Engine, Options, State, Status, WorkTreeLock};
 use crate::assets::icon;
 use crate::canvas::{Canvas, CanvasEvent};
 use crate::document::{self, Conflict, DiskChange, DiskState, Document, Loaded, View};
-use crate::editor::{Editor, Fonts};
+use crate::editor::{Editor, Fonts, Look};
 use crate::embeds::{self, FindBar, PendingImages};
 use crate::export_view::{self, ExportForm, ExportResult};
 use crate::keymap::*;
@@ -37,7 +37,7 @@ use crate::media::Media;
 use crate::palette::{Palette, PaletteEvent};
 use crate::planner::{Job, Mode, Planner};
 use crate::search_panel::{SearchEvent, SearchPanel};
-use crate::settings::SettingsForm;
+use crate::settings::{SettingsForm, Zoom};
 use crate::sync_view;
 use crate::theme::{self, color};
 use crate::timing;
@@ -110,6 +110,7 @@ pub struct Workspace {
     pub(crate) sidebar_visible: bool,
     pub(crate) narrow: bool,
     pub(crate) modal: Option<Modal>,
+    pub(crate) zoom: Zoom,
     pub(crate) message: Option<SharedString>,
     /// Focused when there is no open note.
     focus: FocusHandle,
@@ -195,6 +196,7 @@ impl Workspace {
             sidebar_visible: true,
             narrow: false,
             modal: None,
+            zoom: Zoom::default(),
             message: problems.first().cloned().map(SharedString::from),
             focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
@@ -973,6 +975,7 @@ impl Workspace {
     /// Lets the last commit and push run before the end.
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.save_session(cx);
+        self.store_zoom();
         let is_repository = self
             .sync_status
             .as_ref()
@@ -1387,7 +1390,10 @@ impl Workspace {
             .px_2()
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll)
-            .bg(color(theme::SURFACE))
+            .bg(color(theme::chosen(
+                &self.config.style.sidebar,
+                theme::SURFACE,
+            )))
             .child({
                 let is_active = self.planner.read(cx).visible;
                 let tint = color(if is_active {
@@ -1603,7 +1609,10 @@ impl Workspace {
             .items_center()
             .gap_4()
             .text_xs()
-            .bg(color(theme::SURFACE))
+            .bg(color(theme::chosen(
+                &self.config.style.sidebar,
+                theme::SURFACE,
+            )))
             .text_color(color(theme::MUTED))
             .child(
                 div()
@@ -1681,14 +1690,17 @@ impl Workspace {
             .h_full()
             .w(px(280.))
             .max_w_full()
-            .bg(color(theme::SURFACE))
+            .bg(color(theme::chosen(
+                &self.config.style.sidebar,
+                theme::SURFACE,
+            )))
             .border_r_1()
             .border_color(color(theme::OVERLAY))
             .child(
                 div()
                     .flex_none()
                     .h(px(TOP_BAR))
-                    .px_2()
+                    .px_3()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -1836,6 +1848,8 @@ impl Workspace {
         };
         Some(
             div()
+                // Buttons may have the same names as those behind the dialog.
+                .id("modal")
                 .absolute()
                 .inset_0()
                 .p_4()
@@ -1867,10 +1881,12 @@ pub(crate) fn fonts(config: &Config) -> (Fonts, Fonts) {
         text: config.font_family.clone().into(),
         code: config.code_font_family.clone().into(),
         size: config.font_size,
+        look: Look::new(config),
     };
     let interface = Fonts {
         text: config.ui_font_family.clone().into(),
         size: 13.,
+        look: Look::default(),
         ..notes.clone()
     };
     (notes, interface)
@@ -1933,7 +1949,7 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .when(self.documents[ix].editor().is_some(), |div| {
-                        div.pl(px(if narrow { 12. } else { 32. })).pt_2()
+                        div.pl(px(if narrow { 20. } else { 56. })).pt_2()
                     })
                     .child(self.documents[ix].element()),
                 None if has_planner => div().flex_1().min_h_0().child(self.planner.clone()),
@@ -1950,7 +1966,10 @@ impl Render for Workspace {
             .relative()
             .flex()
             .flex_col()
-            .bg(color(theme::BASE))
+            .bg(color(theme::chosen(
+                &self.config.style.background,
+                theme::BASE,
+            )))
             .text_color(color(theme::TEXT))
             .text_size(px(13.))
             .font_family(self.ui_fonts.text.clone())

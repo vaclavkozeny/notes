@@ -94,9 +94,141 @@ pub fn in_text(before: &str) -> bool {
     groups.last().copied().unwrap_or(false)
 }
 
+/// Places where a long formula can continue on the next row: after relations
+/// and signs outside of all brackets. Empty when it cannot be divided.
+pub fn breaks(latex: &str) -> Vec<usize> {
+    const OPERATORS: &[&str] = &[
+        "to",
+        "rightarrow",
+        "Rightarrow",
+        "leftarrow",
+        "Leftarrow",
+        "leftrightarrow",
+        "Leftrightarrow",
+        "implies",
+        "iff",
+        "mapsto",
+        "in",
+        "notin",
+        "ni",
+        "le",
+        "leq",
+        "ge",
+        "geq",
+        "ne",
+        "neq",
+        "approx",
+        "equiv",
+        "sim",
+        "simeq",
+        "cong",
+        "propto",
+        "ll",
+        "gg",
+        "subset",
+        "subseteq",
+        "supset",
+        "supseteq",
+        "cup",
+        "cap",
+        "setminus",
+        "land",
+        "lor",
+        "wedge",
+        "vee",
+        "pm",
+        "mp",
+        "times",
+        "cdot",
+        "oplus",
+        "otimes",
+        "quad",
+        "qquad",
+        "colon",
+    ];
+    let mut out = Vec::new();
+    let mut depth = 0_i32;
+    let mut at = 0;
+    while let Some(c) = latex[at..].chars().next() {
+        let mut len = c.len_utf8();
+        let mut is_operator = false;
+        match c {
+            '{' | '(' | '[' => depth += 1,
+            '}' | ')' | ']' => depth -= 1,
+            '&' if depth <= 0 => return Vec::new(),
+            '=' | '<' | '>' | '+' | '-' | ',' | ';' => is_operator = true,
+            '\\' => {
+                let rest = &latex[at + 1..];
+                let name = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+                len = 1 + name.max(rest.chars().next().map_or(0, char::len_utf8));
+                match &rest[..name] {
+                    "left" | "begin" => depth += 1,
+                    "right" | "end" => depth -= 1,
+                    // They change everything behind them.
+                    "color" | "displaystyle" | "textstyle" | "over" | "choose" | "tag" => {
+                        return Vec::new();
+                    }
+                    "" if rest.starts_with('{') => depth += 1,
+                    "" if rest.starts_with('}') => depth -= 1,
+                    "" if rest.starts_with('\\') && depth <= 0 => return Vec::new(),
+                    name => is_operator = OPERATORS.contains(&name),
+                }
+                // The bracket belongs to the command.
+                if matches!(&rest[..name], "left" | "right") {
+                    let bracket = latex[at + len..].trim_start();
+                    let spaces = latex.len() - at - len - bracket.len();
+                    let escaped = usize::from(bracket.starts_with('\\'));
+                    let first = bracket[escaped..].chars().next();
+                    if escaped == 0 || !first.is_some_and(|c| c.is_ascii_alphabetic()) {
+                        len += spaces + escaped + first.map_or(0, char::len_utf8);
+                    }
+                }
+            }
+            _ => {}
+        }
+        at += len;
+        let rest = latex[at..].trim_start();
+        let has_script = rest.starts_with(['_', '^', '=', '>']);
+        // A sign at the beginning belongs to what follows it.
+        let last = out.last().copied().unwrap_or(0);
+        let is_first = latex[last..at - len].trim().is_empty();
+        if is_operator && depth == 0 && !has_script && !rest.is_empty() && !is_first {
+            out.push(at);
+        }
+    }
+    if depth == 0 { out } else { Vec::new() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn breaks_of_long_formulas() {
+        let parts = |latex: &str| -> Vec<String> {
+            let mut from = 0;
+            let ends = breaks(latex).into_iter().chain([latex.len()]);
+            ends.map(|end| latex[std::mem::replace(&mut from, end)..end].to_owned())
+                .collect()
+        };
+        assert_eq!(parts("a+b = c"), ["a+", "b =", " c"]);
+        assert_eq!(parts("a = -b"), ["a =", " -b"]);
+        assert_eq!(parts(r"-x \to (a+b)_{i=1}"), [r"-x \to", " (a+b)_{i=1}"]);
+        assert_eq!(
+            parts(r"\left( a+b \right) \le \{c, d\}"),
+            [r"\left( a+b \right) \le", r" \{c, d\}"]
+        );
+        assert_eq!(parts(r"\left\langle a, b \right\rangle + c").len(), 2);
+        for whole in [
+            r"\begin{matrix} a & b \\ c \end{matrix}",
+            "a & b = c",
+            r"\color{red} a = b",
+            "a_{=",
+            "a^+",
+        ] {
+            assert_eq!(parts(whole).len(), 1, "{whole}");
+        }
+    }
 
     /// `|` marks the cursor.
     fn find(text: &str) -> Option<usize> {

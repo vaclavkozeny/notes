@@ -353,6 +353,58 @@ fn unknown_things_survive() {
     );
 }
 
+#[test]
+fn lines_bend_and_straighten() {
+    let mut scene = Scene::parse(STATES).unwrap();
+    let id = arrows(&scene)[0].id.clone();
+    let line = |scene: &Scene| scene.get(&id).unwrap().clone();
+    let old = line(&scene);
+    let (inner, middles) = old.bends();
+    assert_eq!((inner.len(), middles.len()), (0, 1));
+    let place = middles[0] + point(30., 40.);
+    scene.insert_point(&id, 0, place);
+    let bent = line(&scene);
+    assert_eq!(bent.points.len(), 3);
+    assert!(bent.points[1].distance(place) < 1e-6);
+    assert!(bent.start.is_some() && bent.end.is_some());
+    check_ends(&scene);
+    let (inner, middles) = bent.bends();
+    assert!(inner[0].distance(place) < 1e-6 && middles.len() == 2);
+    scene.move_point(&id, 1, place + point(5., 5.));
+    assert!(line(&scene).points[1].distance(place + point(5., 5.)) < 1e-6);
+    check_ends(&scene);
+    // The bend stays when a shape moves.
+    let shape = bent.end.unwrap().element;
+    scene.move_by(&set(&[&shape]), point(60., 20.));
+    assert!(line(&scene).points[1].distance(place + point(5., 5.)) < 1e-6);
+    check_ends(&scene);
+    // Ends are not inner points.
+    scene.remove_point(&id, 0);
+    scene.remove_point(&id, 2);
+    assert_eq!(line(&scene).points.len(), 3);
+    scene.remove_point(&id, 1);
+    assert_eq!(line(&scene).points.len(), 2);
+}
+
+#[test]
+fn right_angled_arrows_become_free() {
+    let mut scene = Scene::parse(&empty_file()).unwrap();
+    let json = r#"{"type":"excalidraw/clipboard","elements":[{"id":"a","type":"arrow",
+        "x":0,"y":0,"width":100,"height":50,"angle":0,"elbowed":true,"roundness":null,
+        "fixedSegments":[{"index":2}],"startIsSpecial":false,"groupIds":[],"mystery":7,
+        "points":[[0,0],[50,0],[50,50],[100,50]],"startBinding":null,"endBinding":null}]}"#;
+    let id = scene.paste(json, None).unwrap().into_iter().next().unwrap();
+    let origin = scene.get(&id).unwrap().points[0];
+    scene.insert_point(&id, 1, origin + point(70., 25.));
+    let line = scene.get(&id).unwrap();
+    assert!(!line.elbowed);
+    let points: Vec<_> = line.points.iter().map(|p| *p - origin).collect();
+    let wanted = [(0., 0.), (50., 0.), (70., 25.), (50., 50.), (100., 50.)];
+    assert_eq!(points, wanted.map(|(x, y)| point(x, y)));
+    let text = scene.copy(&set(&[&id]));
+    assert!(text.contains(r#""fixedSegments":null"#) && text.contains(r#""mystery":7"#));
+}
+
 proptest! {
     #[test]
     fn arrows_hold_wherever_shapes_go(

@@ -16,7 +16,7 @@ use gpui::{
     Pixels, Render, TextRun, Window, WindowTextSystem, div, prelude::*, px,
 };
 
-use crate::editor::{Editor, Fonts};
+use crate::editor::{Editor, Fonts, Look};
 use crate::keymap::*;
 use crate::theme::{self, color};
 
@@ -45,6 +45,16 @@ pub(super) struct Handle {
     y: i8,
 }
 
+/// Part of a line that is dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Knob {
+    End(End),
+    /// Inner point by its order among all points.
+    Point(usize),
+    /// Between this point and the next one, dragging makes a new point.
+    Middle(usize),
+}
+
 pub(super) enum Drag {
     Pan {
         last: gpui::Point<Pixels>,
@@ -68,10 +78,11 @@ pub(super) enum Drag {
         start: Snapshot,
         rect: Rect,
     },
-    LineEnd {
+    Knob {
         id: String,
-        end: End,
+        knob: Knob,
         start: Snapshot,
+        has_moved: bool,
     },
     /// A new element is stretched.
     Create {
@@ -281,6 +292,7 @@ impl Canvas {
             Change::Width(value) => self.style.width = *value,
             Change::Dash(value) => self.style.dash.clone_from(value),
             Change::FontSize(value) => self.style.font_size = *value,
+            Change::Round(value) => self.style.is_round = *value,
             Change::EndHead(_) | Change::StartHead(_) => {}
         }
         if self.selected.is_empty() {
@@ -391,6 +403,10 @@ impl Canvas {
         let size = text.map_or(self.style.font_size, |text| text.size);
         let fonts = Fonts {
             size: ((size * self.zoom) as f32).clamp(11., 48.),
+            look: Look {
+                text: Some(theme::INK),
+                ..Look::default()
+            },
             ..self.fonts.clone()
         };
         let input = cx.new(|cx| {
@@ -491,8 +507,8 @@ impl Render for Canvas {
                 .p_1()
                 .rounded_md()
                 .border_1()
-                .border_color(color(theme::IRIS))
-                .bg(color(theme::SURFACE))
+                .border_color(color(theme::PAPER_ACCENT))
+                .bg(color(theme::PAPER))
                 .occlude()
                 .child(edit.input.clone())
         });
@@ -567,6 +583,7 @@ impl Render for Canvas {
                     .min_h_0()
                     .relative()
                     .overflow_hidden()
+                    .bg(color(theme::PAPER))
                     .child(self.render_area(cx))
                     .children(text),
             )

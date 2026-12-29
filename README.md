@@ -61,6 +61,8 @@ devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 
 Všechny akce jsou v nastavení na kartě Zkratky, tam jde každou změnit.
 
+Velikost textu poznámek mění Shift a kolečko myši.
+
 Barvu složky a ikonu složky nebo souboru nastavíš pravým tlačítkem ve stromu.
 
 ## Kresby
@@ -68,7 +70,9 @@ Barvu složky a ikonu složky nebo souboru nastavíš pravým tlačítkem ve str
 Soubory `.excalidraw.md` z Obsidianu se otevírají v záložce jako poznámky, `![[kresba.excalidraw]]`
 ukáže v poznámce náhled a klik kresbu otevře. Dvojklik na tvar píše text dovnitř. Konec šipky se
 u tvaru přichytí, s Ctrl ne. Kolečko posouvá, Ctrl+kolečko mění měřítko, prostřední tlačítko
-posouvá plátno, Shift drží směr nebo poměr stran. Obrázky, rámy a volná kresba zůstávají v souboru
+posouvá plátno, Shift drží směr nebo poměr stran. Vybranou čáru nebo šipku ohneš tažením za tečku uprostřed
+úseku, se Shiftem do pravého úhlu; dvojklik na bod nebo jeho narovnání ho odebere. Tlačítko s křivkou přepíná
+ostré a zaoblené ohyby. Obrázky, rámy a volná kresba zůstávají v souboru
 beze změny, ale nejdou tu upravovat.
 
 ## Export do PDF
@@ -101,8 +105,17 @@ tasks = "_todo/tasks"                # složka pro nové úkoly
 drawings = "_graphics/Excalidraw"      # složka pro nové kresby
 
 [math]
+scale = 100                           # velikost vzorců v procentech
 menu = true                          # nabídka příkazů ve vzorcích
 auto_brackets = true                 # párové závorky a _{} ^{}
+
+[style]                              # vše jde nastavit i v Nastavení → Styl
+background = "#191724"               # pozadí poznámek
+sidebar = "#1f1d2e"                  # strom souborů a lišty
+bold = "#f6c177"
+italic = "#9ccfd8"
+h1_size = 160                        # v procentech textu, h1 až h6
+h1_color = "#eb6f92"
 
 [math.snippets]                      # vlastní zkratky, • je místo pro kurzor
 dd = "\\frac{\\mathrm{d}•}{\\mathrm{d}x}"

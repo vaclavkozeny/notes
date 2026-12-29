@@ -33,8 +33,8 @@ use crate::keymap::*;
 use crate::media::Media;
 use crate::{assets, theme};
 use element::EditorElement;
-pub use layout::Fonts;
-use layout::{Env, LineLayout, Spec};
+use layout::{Env, LineLayout, Row, Spec};
+pub use layout::{Fonts, Look};
 use popup::Popup;
 pub use view::LinkTarget;
 use view::{CodeCache, FoldKey, Hit};
@@ -47,6 +47,8 @@ pub enum EditorEvent {
     Changed,
     Follow(LinkTarget),
     PasteImage(Image),
+    /// Shift and the wheel: the text should be bigger or smaller.
+    Zoom(Pixels),
     DropFiles(Vec<PathBuf>),
 }
 
@@ -105,6 +107,7 @@ pub struct Editor {
     /// Revision and the line with `$|$`.
     blocks_revision: Option<(u64, Option<(usize, usize)>)>,
     code: CodeCache,
+    tables: view::TableCache,
     folds: HashMap<FoldKey, bool>,
     /// Selection from before the mouse button was pressed.
     frozen: Option<Selection>,
@@ -193,6 +196,7 @@ impl Editor {
             blocks: Blocks::default(),
             blocks_revision: None,
             code: CodeCache::default(),
+            tables: Default::default(),
             folds: HashMap::new(),
             frozen: None,
             pressed_link: None,
@@ -221,6 +225,7 @@ impl Editor {
         self.fonts = fonts;
         // Nothing laid out so far has the right size.
         self.cache.clear();
+        self.tables.clear();
         self.cache_width = None;
         cx.notify();
     }
@@ -569,16 +574,16 @@ impl Editor {
                 return self.move_to(self.text().len(), extend, cx);
             }
         }
-        let offset = self.offset_in_row(line, &layout, row, x);
+        let is_last = row + 1 == layout.rows.len();
+        let offset = self.offset_in_row(line, &layout.rows[row], is_last, x);
         self.move_to(offset, extend, cx);
         self.goal_x = Some(x);
     }
 
-    fn offset_in_row(&self, line: usize, layout: &LineLayout, row: usize, x: Pixels) -> usize {
+    fn offset_in_row(&self, line: usize, row: &Row, is_last: bool, x: Pixels) -> usize {
         let start = self.buffer.line_range(line).start;
-        let row_layout = &layout.rows[row];
-        let offset = start + row_layout.offset_for_x(x);
-        if row + 1 < layout.rows.len() && offset == start + row_layout.source.end {
+        let offset = start + row.offset_for_x(x);
+        if !is_last && offset == start + row.source.end {
             self.previous(offset)
         } else {
             offset
@@ -607,19 +612,26 @@ impl Editor {
             .iter()
             .find(|line| local.y < line.y + line.layout.height)
             .or(self.visible.last())?;
-        let row = line.layout.row_at(local.y - line.y);
-        Some(self.offset_in_row(line.line, &line.layout, row, local.x + self.scroll_x))
+        let x = local.x + self.scroll_x;
+        let (row, is_last) = line.layout.row_at(x, local.y - line.y);
+        Some(self.offset_in_row(line.line, row, is_last, x))
     }
 
     // Layout and scrolling.
 
     fn line_layout(&mut self, line: usize, window: &Window) -> Rc<LineLayout> {
         self.update_blocks();
-        let spec = if self.multiline {
+        let mut spec = if self.multiline {
             self.spec(line)
         } else {
             Spec::default()
         };
+        if spec.table.is_some() {
+            let widths = self.table_widths(line, &spec, window);
+            spec.table
+                .iter_mut()
+                .for_each(|t| t.widths = widths.clone());
+        }
         let range = self.buffer.line_range(line);
         let text = &self.buffer.text()[range.clone()];
         let marked = self
@@ -657,7 +669,14 @@ impl Editor {
             window,
         };
         let cacheable = marked.is_none();
-        let layout = Rc::new(layout::lay_out(text, projection, spec, marked, &env));
+        let layout = Rc::new(match &spec.table {
+            Some(table) => {
+                let header = table.is_header;
+                let cells = preview::project_cells(text, spec.prefix, &spec.view, header);
+                layout::lay_out_table(text, cells, spec, table, &env)
+            }
+            None => layout::lay_out(text, projection, spec, marked, &env),
+        });
         if cacheable && !layout.pending {
             self.cache.insert(key, layout.clone());
         }
@@ -671,10 +690,12 @@ impl Editor {
         if self.cache_width != Some(bounds.size.width) {
             self.cache_width = Some(bounds.size.width);
             self.old_cache.clear();
+            self.tables.clear();
         }
         if self.media_generation != self.media.generation() {
             self.media_generation = self.media.generation();
             self.old_cache.clear();
+            self.tables.clear();
         }
         if !self.multiline {
             return self.prepare_input(window);
@@ -1485,7 +1506,14 @@ impl Render for Editor {
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 if this.multiline {
                     let line = px(this.fonts.size * 1.55 * 3.);
-                    this.scroll_by(-event.delta.pixel_delta(line).y, cx)
+                    let delta = event.delta.pixel_delta(line);
+                    if event.modifiers.shift {
+                        // Some systems turn the wheel to the side with Shift.
+                        let is_down = delta.y != px(0.);
+                        let delta = if is_down { delta.y } else { delta.x };
+                        return cx.emit(EditorEvent::Zoom(delta));
+                    }
+                    this.scroll_by(-delta.y, cx)
                 }
             }))
             .cursor_text()

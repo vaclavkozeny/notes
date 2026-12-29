@@ -78,6 +78,8 @@ pub enum Change {
     /// `None` is no arrowhead.
     EndHead(Option<String>),
     StartHead(Option<String>),
+    /// Curved lines and round corners.
+    Round(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -478,12 +480,7 @@ impl Scene {
     }
 
     fn base(&self, kind: &Kind, name: &str, rect: Rect, style: &Style) -> Value {
-        let roundness = match kind {
-            _ if !style.is_round => Value::Null,
-            Kind::Shape(Form::Rectangle) => json!({ "type": 3 }),
-            Kind::Text => Value::Null,
-            _ => json!({ "type": 2 }),
-        };
+        let roundness = roundness(kind, style.is_round);
         json!({
             "id": id_for(kind),
             "type": name,
@@ -865,6 +862,87 @@ impl Scene {
         self.follow(&HashSet::new());
     }
 
+    /// Makes a line one that can be bent anywhere: without a rotation and
+    /// without the right angles that Excalidraw would compute again.
+    fn loosen(&mut self, line: &str) -> Option<Element> {
+        let element = self.get(line).filter(|e| e.is_linear())?.clone();
+        if element.angle != 0. {
+            let center = element.rect.center();
+            let points = element.points.iter();
+            let points: Vec<_> = points.map(|p| p.rotated(center, element.angle)).collect();
+            self.update(line, |map| {
+                map.insert("angle".into(), 0.into());
+                set_points(map, &points);
+            });
+        }
+        if element.elbowed {
+            self.update(line, |map| {
+                map.insert("elbowed".into(), false.into());
+                for key in ["fixedSegments", "startIsSpecial", "endIsSpecial"] {
+                    if map.contains_key(key) {
+                        map.insert(key.into(), Value::Null);
+                    }
+                }
+            });
+            // Ends of such arrows are attached in another way.
+            let points = self.get(line)?.points.clone();
+            let last = points.len() - 1;
+            for (end, binding, tip, from) in [
+                (End::Start, &element.start, points[0], points[1]),
+                (End::End, &element.end, points[last], points[last - 1]),
+            ] {
+                let Some(shape) = binding.as_ref().map(|b| b.element.clone()) else {
+                    continue;
+                };
+                if let Some(outline) = self.get(&shape).and_then(Element::outline) {
+                    let binding = binding::attach(&shape, &outline, from, tip);
+                    self.bind(line, end, Some(binding));
+                }
+            }
+        }
+        self.get(line).cloned()
+    }
+
+    fn bend(&mut self, line: &str, change: impl FnOnce(&mut Vec<Point>)) {
+        let Some(element) = self.loosen(line) else {
+            return;
+        };
+        let mut points = element.points;
+        change(&mut points);
+        self.update(line, |map| set_points(map, &points));
+        if let Some(element) = self.get(line).cloned() {
+            self.reattach(&element);
+        }
+        self.follow(&HashSet::new());
+    }
+
+    /// Bends a line in a new point behind the point `after`.
+    pub fn insert_point(&mut self, line: &str, after: usize, at: Point) {
+        self.bend(line, |points| {
+            if after + 1 < points.len() {
+                points.insert(after + 1, at);
+            }
+        });
+    }
+
+    /// Moves a point that is not at the end.
+    pub fn move_point(&mut self, line: &str, ix: usize, to: Point) {
+        self.bend(line, |points| {
+            if (1..points.len().saturating_sub(1)).contains(&ix) {
+                points[ix] = to;
+            }
+        });
+    }
+
+    /// Removes a point that is not at the end.
+    pub fn remove_point(&mut self, line: &str, ix: usize) {
+        self.bend(line, |points| {
+            if (1..points.len().saturating_sub(1)).contains(&ix) {
+                points.remove(ix);
+            }
+        });
+    }
+
     /// Stretches elements as their common bounds change.
     pub fn resize(&mut self, ids: &HashSet<String>, from: Rect, to: Rect, measure: Measure) {
         let scale = |from: f64, to: f64| if from > 0. { to / from } else { 1. };
@@ -950,6 +1028,12 @@ impl Scene {
                 Change::Width(width) if !is_text => ("strokeWidth", number(*width)),
                 Change::Dash(dash) if !is_text => ("strokeStyle", dash.as_str().into()),
                 Change::FontSize(size) if is_text => ("fontSize", number(*size)),
+                // Right-angled arrows have no curves.
+                Change::Round(value)
+                    if !is_text && !element.elbowed && element.is_round != *value =>
+                {
+                    ("roundness", roundness(&element.kind, *value))
+                }
                 Change::EndHead(head) if element.kind == Kind::Arrow => {
                     ("endArrowhead", head.as_deref().into())
                 }
@@ -1102,6 +1186,15 @@ fn elbow(from: Point, to: Point) -> Vec<Point> {
     } else {
         let y = from.y + d.y / 2.;
         vec![from, point(from.x, y), point(to.x, y), to]
+    }
+}
+
+fn roundness(kind: &Kind, is_round: bool) -> Value {
+    match kind {
+        _ if !is_round => Value::Null,
+        Kind::Shape(Form::Rectangle) => json!({ "type": 3 }),
+        Kind::Text => Value::Null,
+        _ => json!({ "type": 2 }),
     }
 }
 

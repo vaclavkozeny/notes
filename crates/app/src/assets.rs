@@ -72,6 +72,7 @@ icons![
     "diamond",
     "move-up-right",
     "minus",
+    "spline",
     "type",
     "arrow-up-to-line",
     "arrow-down-to-line",

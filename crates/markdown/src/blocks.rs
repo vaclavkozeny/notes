@@ -3,6 +3,9 @@
 
 use std::ops::Range;
 
+use crate::table::{self, Align};
+use crate::{list, preview};
+
 /// What a line means after its quote prefix is taken away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Role {
@@ -34,6 +37,8 @@ pub enum BlockKind {
     Math {
         complete: bool,
     },
+    /// The first line is the header, the second one the delimiter.
+    Table(Vec<Align>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +202,9 @@ impl Blocks {
         let mut quotes: Vec<usize> = Vec::new();
         let mut leaf = 0;
         let mut inside = Inside::Nothing;
+        // The table above and cells of the last line, which may be a header.
+        let mut table: Option<usize> = None;
+        let mut header: Option<(usize, Option<usize>)> = None;
         for (ix, line) in source.enumerate() {
             if ix == 0 && line.trim_end() == "---" {
                 inside = Inside::Frontmatter;
@@ -251,6 +259,8 @@ impl Blocks {
             }
             let content = &line[prefix..];
             let parent = quotes.last().copied();
+            let above = table.take();
+            let last = header.take();
             if let Some((marker, len, _)) = fence(content) {
                 leaf = this.open(BlockKind::Code, ix, parent);
                 inside = Inside::Code { marker, len };
@@ -259,7 +269,22 @@ impl Blocks {
                 leaf = this.open(BlockKind::Math { complete: false }, ix, parent);
                 inside = Inside::Math;
                 this.push(Role::Math, prefix, Some(leaf));
+            } else if let Some(open) =
+                above.filter(|open| this.blocks[*open].parent == parent && is_row(content))
+            {
+                this.push(Role::Text, prefix, Some(open));
+                table = Some(open);
+            } else if let Some(aligns) = table::delimiter(content).filter(|_| is_row(content))
+                && last == Some((aligns.len(), parent))
+            {
+                let open = this.open(BlockKind::Table(aligns), ix - 1, parent);
+                this.lines[ix - 1].block = Some(open);
+                this.push(Role::Text, prefix, Some(open));
+                table = Some(open);
             } else {
+                if is_row(content) && callout(content).is_none() {
+                    header = Some((table::cells(content, 0).len(), parent));
+                }
                 this.push(Role::Text, prefix, parent);
             }
         }
@@ -295,6 +320,12 @@ impl Blocks {
     pub fn outermost(&self, line: usize) -> Option<usize> {
         self.chain(self.lines.get(line)?.block).last()
     }
+}
+
+fn is_row(content: &str) -> bool {
+    content.contains('|')
+        && list::marker_len(content).is_none()
+        && preview::heading_level(content) == 0
 }
 
 fn opens_math(content: &str) -> bool {
@@ -370,6 +401,30 @@ mod tests {
             &line[blocks.lines[ix].prefix..]
         });
         assert_eq!(block_latex(content), "a");
+    }
+
+    #[test]
+    fn tables() {
+        let tables = |text: &str| -> Vec<(usize, usize)> {
+            let blocks = parse(text).blocks.into_iter();
+            let tables = blocks.filter(|block| matches!(block.kind, BlockKind::Table(_)));
+            tables
+                .map(|block| (block.lines.start, block.lines.end))
+                .collect()
+        };
+        assert_eq!(tables("x\n| a | b |\n|---|--:|\n| 1 | 2 |\n\ny"), [(1, 4)]);
+        assert_eq!(tables("a | b\n- | -\n1 | 2\nkonec"), []);
+        assert_eq!(tables("a | b\n--|--\n1 | 2\nkonec"), [(0, 3)]);
+        assert_eq!(tables("| a |\n|---|---|"), []);
+        assert_eq!(tables("| a |\n\n|---|"), []);
+        assert_eq!(tables("> | a |\n> |---|\n> | b |\n| c |"), [(0, 3)]);
+        assert_eq!(tables("> [!tip] a | b\n> |---|---|"), []);
+        assert_eq!(tables("|a|\n|-|\n```\n|a|\n|-|\n```"), [(0, 2)]);
+        let nested = parse("> [!tip]\n> |a|\n> |-|");
+        assert_eq!(
+            nested.blocks[nested.lines[1].block.unwrap()].parent,
+            Some(0)
+        );
     }
 
     #[test]

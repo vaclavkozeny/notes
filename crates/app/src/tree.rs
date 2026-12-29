@@ -33,6 +33,8 @@ pub enum TreeEvent {
     },
 }
 
+/// Space before the first level.
+const START: f32 = 12.;
 const INDENT: f32 = 16.;
 
 struct TreeRow {
@@ -290,7 +292,7 @@ impl Tree {
                         div().size_full().py(px(1.)).child(
                             div()
                                 .size_full()
-                                .pl(px(4. + INDENT * row.depth as f32))
+                                .pl(px(START + INDENT * row.depth as f32))
                                 .pr_2()
                                 .flex()
                                 .items_center()
@@ -320,7 +322,7 @@ impl Tree {
                             .absolute()
                             .top_0()
                             .bottom_0()
-                            .left(px(8. + 4. + 7. + INDENT * depth as f32))
+                            .left(px(8. + START + 7. + INDENT * depth as f32))
                             .w(px(1.))
                             .bg(color(theme::HIGHLIGHT))
                     }))

@@ -30,6 +30,7 @@ pub struct Config {
     pub drawings: String,
     pub sync: Sync,
     pub math: Math,
+    pub style: Style,
     /// Terminal program with arguments, otherwise a usual one is searched for.
     pub terminal: Option<String>,
     /// Action name -> keystroke, e.g. `quick_open = "ctrl-o"`.
@@ -50,6 +51,7 @@ impl Default for Config {
             drawings: "_graphics/Excalidraw".into(),
             sync: Sync::default(),
             math: Math::default(),
+            style: Style::default(),
             terminal: None,
             keys: BTreeMap::new(),
         }
@@ -60,6 +62,8 @@ impl Default for Config {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Math {
+    /// Size next to the text in percent.
+    pub scale: u64,
     /// Menu with commands.
     pub menu: bool,
     /// Pairs of brackets and braces after `_` and `^`.
@@ -71,10 +75,71 @@ pub struct Math {
 impl Default for Math {
     fn default() -> Self {
         Self {
+            scale: 100,
             menu: true,
             auto_brackets: true,
             snippets: BTreeMap::new(),
         }
+    }
+}
+
+/// Colors are `#rrggbb`, empty ones are those of the theme. Sizes are in
+/// percent of the text.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Style {
+    pub background: String,
+    pub sidebar: String,
+    pub bold: String,
+    pub italic: String,
+    pub h1_size: u64,
+    pub h1_color: String,
+    pub h2_size: u64,
+    pub h2_color: String,
+    pub h3_size: u64,
+    pub h3_color: String,
+    pub h4_size: u64,
+    pub h4_color: String,
+    pub h5_size: u64,
+    pub h5_color: String,
+    pub h6_size: u64,
+    pub h6_color: String,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            background: String::new(),
+            sidebar: String::new(),
+            bold: String::new(),
+            italic: String::new(),
+            h1_size: 160,
+            h1_color: String::new(),
+            h2_size: 140,
+            h2_color: String::new(),
+            h3_size: 125,
+            h3_color: String::new(),
+            h4_size: 115,
+            h4_color: String::new(),
+            h5_size: 110,
+            h5_color: String::new(),
+            h6_size: 105,
+            h6_color: String::new(),
+        }
+    }
+}
+
+impl Style {
+    /// Size and color by the level.
+    pub fn headings(&self) -> [(u64, &str); 6] {
+        [
+            (self.h1_size, &self.h1_color),
+            (self.h2_size, &self.h2_color),
+            (self.h3_size, &self.h3_color),
+            (self.h4_size, &self.h4_color),
+            (self.h5_size, &self.h5_color),
+            (self.h6_size, &self.h6_color),
+        ]
     }
 }
 
