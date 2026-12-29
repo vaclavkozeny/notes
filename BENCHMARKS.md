@@ -119,3 +119,15 @@ Stejný postup, balíček z `nix build`.
 | Psaní uprostřed 5 000 řádků (66 vstupů) | < 16 ms | medián 1,9 ms, p95 3,4 ms, nejhůř 6,1 ms |
 | CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
 | RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 105 / 71, 106 / 72, 122 / 88 MB |
+
+## Po druhých připomínkách (2026-12-29, 5583be5)
+
+Stejný postup, balíček z `nix build`, starty 5 běhů.
+
+| Metrika | Cíl | Naměřeno |
+|---|---|---|
+| První snímek, teplá cache | < 500 ms | 169–186 ms |
+| Načtený strom, teplá cache | < 500 ms | 193–229 ms |
+| Psaní uprostřed 5 000 řádků (66 vstupů) | < 16 ms | medián 3,4 ms, p95 4,2 ms, nejhůř 5,2 ms |
+| CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
+| RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 112 / 77, 113 / 78, 129 / 94 MB |
