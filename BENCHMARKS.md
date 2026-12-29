@@ -92,3 +92,18 @@ Stejný postup. Typst a jeho data přidaly asi 6 MB RAM. Export běží na pozad
 | RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 105 / 75, 106 / 77, 123 / 94 MB |
 | Export `fixtures/export` (5 stránek), od potvrzení po soubor | – | 0,6 s |
 | RAM (RSS) po exportu | – | 150 MB |
+
+## Fáze 7 (2026-12-29, 298e5bf)
+
+Stejný postup. Start vychází podle stavu počítače buď kolem 150 ms, nebo kolem 300 ms; střídavé měření
+s balíčkem fáze 6 (3 × 5 běhů každý) dalo u obou stejné dvě skupiny.
+
+| Metrika | Cíl | Naměřeno |
+|---|---|---|
+| První snímek, teplá cache (20 běhů) | < 500 ms | 155–312 ms |
+| Načtený strom, teplá cache (20 běhů) | < 500 ms | 173–388 ms |
+| Psaní uprostřed 5 000 řádků (66 vstupů) | < 16 ms | medián 1,8 ms, p95 2,5 ms, nejhůř 3,9 ms |
+| CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
+| RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 116 / 86, 117 / 88, 132 / 102 MB |
+| Export `fixtures/export` (5 stránek) | – | 0,3 s |
+| RAM (RSS) po exportu | – | 158 MB |
