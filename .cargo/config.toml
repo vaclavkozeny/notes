@@ -1,0 +1,7 @@
+# Safety net: never use more than half of the T480's 8 threads.
+# The devenv shell exports CARGO_BUILD_JOBS computed from nproc.
+[build]
+jobs = 4
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=mold", "-C", "link-arg=-Wl,--thread-count=4"]
