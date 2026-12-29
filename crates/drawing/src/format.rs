@@ -10,6 +10,8 @@ use std::ops::Range;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::texts;
+
 /// The plugin splits base64 into chunks of this length, separated by a blank line.
 const BASE64_CHUNK: usize = 256;
 
@@ -75,16 +77,59 @@ impl DrawingFile {
             "\n"
         };
         let json = to_json(&self.scene, self.pretty)?;
+        let new: Vec<_> = texts_of(&self.scene).collect();
+        let old = texts_of(&self.original).collect();
+        // Everything up to the heading of the drawing.
+        let head = &self.raw[..self.payload.start];
+        let heading = head.rfind("# Drawing").unwrap_or(head.len());
+        let heading = head[..heading].rfind('\n').map_or(0, |ix| ix + 1);
+        let markdown = texts::update(&head[..heading], &old, &new, eol);
         let payload = match self.encoding {
             Encoding::Json => json.replace('\n', eol),
             Encoding::CompressedJson => compress(&json, eol),
         };
         Ok(format!(
-            "{}{payload}{eol}{}",
-            &self.raw[..self.payload.start],
+            "{markdown}{}{payload}{eol}{}",
+            &head[heading..],
             &self.raw[self.payload.end..]
         ))
     }
+}
+
+/// Ids and texts of all text elements.
+fn texts_of(scene: &Value) -> impl Iterator<Item = (String, String)> {
+    let elements = scene["elements"].as_array().into_iter().flatten();
+    elements
+        .filter(|element| element["type"] == "text" && element["isDeleted"] != true)
+        .filter_map(|element| {
+            let text = element["rawText"]
+                .as_str()
+                .or(element["originalText"].as_str())
+                .or(element["text"].as_str())?;
+            Some((element["id"].as_str()?.to_owned(), text.to_owned()))
+        })
+}
+
+/// A drawing without any elements.
+pub fn empty_file() -> String {
+    let scene = r##"{
+	"type": "excalidraw",
+	"version": 2,
+	"source": "https://github.com/zsviczian/obsidian-excalidraw-plugin",
+	"elements": [],
+	"appState": {
+		"gridSize": 20,
+		"viewBackgroundColor": "#ffffff"
+	},
+	"files": {}
+}"##;
+    let warning = "==⚠  Switch to EXCALIDRAW VIEW in the MORE OPTIONS menu of this document. ⚠== \
+        You can decompress Drawing data with the command palette: 'Decompress current Excalidraw \
+        file'. For more info check in plugin settings under 'Saving'";
+    format!(
+        "---\n\nexcalidraw-plugin: parsed\ntags: [excalidraw]\n\n---\n{warning}\n\n\n\
+         # Excalidraw Data\n\n## Text Elements\n%%\n## Drawing\n```json\n{scene}\n```\n%%"
+    )
 }
 
 /// Finds the fenced block after the last `## Drawing` heading. The range starts

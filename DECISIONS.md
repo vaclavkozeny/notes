@@ -133,3 +133,24 @@
 - Hotové úkoly bez `completedDate` jsou v kanbanu mezi staršími.
 - Přetažení do řádku „celý den“ odebere čas, do seznamu bez termínu odebere `scheduled`.
 - Barva úkolu a kategorie je název z palety (jako u složek) nebo `#rrggbb`.
+
+## Fáze 5
+
+- **Pravidla šipek jsou z Excalidrawu 0.18** (`focus` + `gap`). Test počítá všech 16 konců v kresbě
+  z Obsidianu a vychází do 1,5 px od uložených. Novější `fixedPoint` se u nových vazeb píše jako
+  `null`, protože ho kresby ve vaultu nemají.
+- Když by šipka po posunu tvar minula, natočí se ke středu, aby konec zůstal na obrysu. Uložený
+  `focus` se tím nemění, takže po návratu tvaru je šipka zase stejná.
+- Šipka, kterou posuneš bez jejích tvarů, se odpojí. Oba konce na jednom tvaru se nepřichytí.
+- JSON zůstává zdrojem pravdy: mění se jen dotčené klíče dotčených prvků, pořadí klíčů i neznámé
+  vlastnosti přežijí. Smazané prvky se ze souboru odstraní, `isDeleted` z Obsidianu zůstane.
+- Zamčené prvky, obrázky, rámy a volná kresba nejdou vybrat. Volná kresba se vykreslí čarou, ostatní
+  jako přeškrtnutý rámeček.
+- Otočené prvky jdou posouvat, ne měnit jejich velikost.
+- Text se kreslí písmem aplikace, ne ručním písmem Excalidrawu. Zalomení uložené v souboru se
+  používá tak, jak je, a přepočítá se až při změně textu nebo tvaru.
+- Barvy se pro tmavý motiv převádějí stejně jako v Excalidrawu, v souboru zůstávají původní.
+- Šrafovaná výplň se kreslí jako plná; v souboru zůstává.
+- Psaný text se do kresby zapíše po Esc, kliknutí vedle nebo při zavření záložky.
+- Vadnou kresbu na disku aplikace nikdy nepřepíše, ukáže konflikt.
+- Strom souborů nečeká na načtení úkolů; ve fázi 4 ho to zdržovalo asi o 230 ms.

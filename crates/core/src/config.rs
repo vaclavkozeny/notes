@@ -26,6 +26,8 @@ pub struct Config {
     pub attachments: String,
     /// Folder for new tasks.
     pub tasks: String,
+    /// Folder for new drawings.
+    pub drawings: String,
     pub sync: Sync,
     pub math: Math,
     /// Terminal program with arguments, otherwise a usual one is searched for.
@@ -45,6 +47,7 @@ impl Default for Config {
             autosave_ms: 1000,
             attachments: "_graphics/Attachment".into(),
             tasks: "_todo/tasks".into(),
+            drawings: "_graphics/Excalidraw".into(),
             sync: Sync::default(),
             math: Math::default(),
             terminal: None,

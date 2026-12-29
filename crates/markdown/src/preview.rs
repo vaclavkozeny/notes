@@ -399,7 +399,13 @@ impl Painter<'_> {
         let target = inner.start..inner.start + target_len;
         self.push(plain..at, base, Kind::Text);
         let revealed = self.view.reveals(&whole);
-        if bang == 1 && is_image(&self.line[target.clone()]) && !revealed {
+        let name = &self.line[target.clone()];
+        if bang == 1 && (is_image(name) || is_drawing(name)) && !revealed {
+            if is_drawing(name) {
+                // A click opens the drawing.
+                let link = (whole.clone(), Target::Note(target.clone()));
+                self.out.links.push(link);
+            }
             let size = content.get(target_len + 1..).unwrap_or_default();
             let width = size.rsplit('|').next().and_then(image_width);
             let style = Style {
@@ -568,6 +574,13 @@ fn image_width(text: &str) -> Option<u32> {
     width.parse().ok().filter(|width| *width > 0)
 }
 
+/// `drawing.excalidraw`, also with `.md` and a heading.
+pub fn is_drawing(target: &str) -> bool {
+    let target = target.split('#').next().unwrap_or_default().trim_end();
+    let target = target.strip_suffix(".md").unwrap_or(target);
+    target.to_ascii_lowercase().ends_with(".excalidraw")
+}
+
 pub fn is_image(target: &str) -> bool {
     let target = target.split(['#', '?']).next().unwrap_or_default();
     let extension = target
@@ -660,7 +673,7 @@ mod tests {
         assert_eq!(shown("[a *b*](u(1).md) x", None), "a b x");
         assert_eq!(shown("![[o b.png|400]]", None), "<o b.png Some(400)>");
         assert_eq!(shown("![x|50x20](a/b.JPG)", None), "<a/b.JPG Some(50)>");
-        assert_eq!(shown("![[Kresba.excalidraw]]", None), "Kresba.excalidraw");
+        assert_eq!(shown("![[Kresba.excalidraw]]", None), "<Kresba.excalidraw None>");
         assert_eq!(shown("![[a.png]]", Some(0)), "![[a.png]]");
         let line = "viz [t](http://x.cz/a), https://y.cz.";
         let links = project(line, Role::Text, 0, &live(None)).links;

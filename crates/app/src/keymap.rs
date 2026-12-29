@@ -84,6 +84,23 @@ actions!(
         UndoTask,
         NextField,
         PreviousField,
+        NewDrawing,
+        Duplicate,
+        ToFront,
+        ToBack,
+        Forward,
+        Backward,
+        ToolSelect,
+        ToolRectangle,
+        ToolDiamond,
+        ToolEllipse,
+        ToolArrow,
+        ToolLine,
+        ToolText,
+        ToggleGrid,
+        ZoomIn,
+        ZoomOut,
+        ZoomFit,
     ]
 );
 
@@ -99,6 +116,7 @@ const EDITOR: &str = "Editor";
 const NOTE: &str = "Editor && multiline";
 const MENU: &str = "Menu";
 const PLANNER: &str = "Planner";
+const CANVAS: &str = "Canvas";
 
 fn entries() -> Vec<Entry> {
     fn e(
@@ -232,6 +250,34 @@ fn entries() -> Vec<Entry> {
         e("undo_task", &["ctrl-z"], PLANNER, UndoTask),
         e("next_field", &["tab"], "TaskForm", NextField),
         e("previous_field", &["shift-tab"], "TaskForm", PreviousField),
+        e("new_drawing", &["ctrl-shift-n"], "", NewDrawing),
+        e("drawing_undo", &["ctrl-z"], CANVAS, Undo),
+        e("drawing_redo", &["ctrl-shift-z", "ctrl-y"], CANVAS, Redo),
+        e("drawing_copy", &["ctrl-c", "ctrl-insert"], CANVAS, Copy),
+        e("drawing_cut", &["ctrl-x", "shift-delete"], CANVAS, Cut),
+        e("drawing_paste", &["ctrl-v", "shift-insert"], CANVAS, Paste),
+        e("drawing_delete", &["delete", "backspace"], CANVAS, Delete),
+        e("drawing_select_all", &["ctrl-a"], CANVAS, SelectAll),
+        e("duplicate", &["ctrl-d"], CANVAS, Duplicate),
+        e("nudge_left", &["left"], CANVAS, Left),
+        e("nudge_right", &["right"], CANVAS, Right),
+        e("nudge_up", &["up"], CANVAS, Up),
+        e("nudge_down", &["down"], CANVAS, Down),
+        e("to_front", &["ctrl-shift-up"], CANVAS, ToFront),
+        e("to_back", &["ctrl-shift-down"], CANVAS, ToBack),
+        e("forward", &["ctrl-up"], CANVAS, Forward),
+        e("backward", &["ctrl-down"], CANVAS, Backward),
+        e("tool_select", &["v"], CANVAS, ToolSelect),
+        e("tool_rectangle", &["r"], CANVAS, ToolRectangle),
+        e("tool_diamond", &["d"], CANVAS, ToolDiamond),
+        e("tool_ellipse", &["o"], CANVAS, ToolEllipse),
+        e("tool_arrow", &["a"], CANVAS, ToolArrow),
+        e("tool_line", &["l"], CANVAS, ToolLine),
+        e("tool_text", &["t"], CANVAS, ToolText),
+        e("toggle_grid", &["g"], CANVAS, ToggleGrid),
+        e("zoom_in", &["+", "="], CANVAS, ZoomIn),
+        e("zoom_out", &["-"], CANVAS, ZoomOut),
+        e("zoom_fit", &["f", "home"], CANVAS, ZoomFit),
     ]
 }
 

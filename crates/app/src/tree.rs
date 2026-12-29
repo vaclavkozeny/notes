@@ -21,11 +21,16 @@ pub enum TreeEvent {
     Open(PathBuf),
     NewNote(PathBuf),
     NewFolder(PathBuf),
+    /// Into the folder from the configuration.
+    NewDrawing,
     Rename(PathBuf),
     Trash(PathBuf),
     SetColor(PathBuf, Option<&'static str>),
     SetIcon(PathBuf, Option<&'static str>),
-    Move { from: PathBuf, to_dir: PathBuf },
+    Move {
+        from: PathBuf,
+        to_dir: PathBuf,
+    },
 }
 
 const INDENT: f32 = 16.;
@@ -433,6 +438,7 @@ impl Tree {
         let mut items = vec![
             ("Nová poznámka", TreeEvent::NewNote(dir.clone())),
             ("Nová složka", TreeEvent::NewFolder(dir)),
+            ("Nová kresba", TreeEvent::NewDrawing),
         ];
         if path != self.root {
             items.push(("Přejmenovat", TreeEvent::Rename(path.clone())));

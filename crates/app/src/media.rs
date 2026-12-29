@@ -9,6 +9,7 @@ use std::sync::Arc;
 use gpui::{Hsla, ImageId, RenderImage, Window};
 use image::{Frame, RgbaImage, imageops::FilterType};
 use notes_core::links::{LinkIndex, LinkKind};
+use notes_core::vault::{FileKind, file_kind};
 use resvg::{tiny_skia, usvg};
 
 use crate::math::{self, Formula};
@@ -248,7 +249,12 @@ fn bytes(image: &RenderImage) -> usize {
 pub fn load(key: &PictureKey) -> Result<Picture, String> {
     let data = std::fs::read(&key.path).map_err(|error| error.to_string())?;
     let is_svg = (key.path.extension()).is_some_and(|e| e.eq_ignore_ascii_case("svg"));
-    if is_svg {
+    if file_kind(&key.path) == FileKind::Drawing {
+        let text = String::from_utf8(data).map_err(|error| error.to_string())?;
+        let scene = drawing::scene::Scene::parse(&text).map_err(|error| error.to_string())?;
+        let svg = drawing::figure::svg(&scene, true, "Inter");
+        load_svg(svg.as_bytes(), key.width)
+    } else if is_svg {
         load_svg(&data, key.width)
     } else {
         load_bitmap(&data, key.width)

@@ -67,6 +67,15 @@ icons![
     "circle",
     "tag",
     "trash-2",
+    "mouse-pointer-2",
+    "square",
+    "diamond",
+    "move-up-right",
+    "minus",
+    "type",
+    "arrow-up-to-line",
+    "arrow-down-to-line",
+    "grid-3x3",
 ];
 
 /// Icons offered for files and folders.

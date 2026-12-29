@@ -199,8 +199,8 @@ impl Workspace {
                 Ok((links, index)) => {
                     this.media.set_links(index);
                     this.files_changed();
-                    if let Some(ix) = this.document_index(editor) {
-                        let editor = this.documents[ix].editor.clone();
+                    let ix = this.document_index(editor);
+                    if let Some(editor) = ix.and_then(|ix| this.documents[ix].editor()) {
                         editor.update(cx, |editor, cx| editor.insert_at_cursor(&links, cx));
                     }
                 }
@@ -213,14 +213,10 @@ impl Workspace {
     // Searching in the note.
 
     pub(crate) fn show_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ix) = self.active else {
+        let Some(editor) = self.active.and_then(|ix| self.documents[ix].editor()) else {
             return;
         };
-        let selected = self.documents[ix]
-            .editor
-            .read(cx)
-            .selected_text()
-            .to_owned();
+        let selected = editor.read(cx).selected_text().to_owned();
         if self.find.is_none() {
             let fonts = self.ui_fonts.clone();
             let input = cx.new(|cx| Editor::input("Najít v poznámce…", fonts, cx));
@@ -251,14 +247,15 @@ impl Workspace {
 
     /// Highlights matches in the active note and optionally goes to the first.
     pub(crate) fn apply_find(&mut self, jump: bool, cx: &mut Context<Self>) {
-        let (Some(find), Some(ix)) = (&self.find, self.active) else {
+        let editor = self.active.and_then(|ix| self.documents[ix].editor());
+        let (Some(find), Some(editor)) = (&self.find, editor) else {
             return;
         };
         let text = find.input.read(cx).text().to_owned();
         let query = (!text.is_empty())
             .then(|| Query::new(&text, SearchOptions::default()).ok())
             .flatten();
-        self.documents[ix].editor.update(cx, |editor, cx| {
+        editor.update(cx, |editor, cx| {
             editor.set_find(query, cx);
             if jump {
                 editor.find_next(None, cx);
@@ -268,8 +265,8 @@ impl Workspace {
     }
 
     pub(crate) fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if let (Some(_), Some(ix)) = (&self.find, self.active) {
-            let editor = self.documents[ix].editor.clone();
+        let editor = self.active.and_then(|ix| self.documents[ix].editor());
+        if let (Some(_), Some(editor)) = (&self.find, editor) {
             editor.update(cx, |editor, cx| editor.find_next(Some(forward), cx));
             cx.notify();
         }
@@ -277,8 +274,7 @@ impl Workspace {
 
     pub(crate) fn close_find(&mut self, cx: &mut Context<Self>) {
         self.find = None;
-        for document in &self.documents {
-            let editor = document.editor.clone();
+        for editor in self.documents.iter().filter_map(|d| d.editor()) {
             editor.update(cx, |editor, cx| editor.set_find(None, cx));
         }
         cx.notify();
@@ -286,7 +282,7 @@ impl Workspace {
 
     pub(crate) fn render_find(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let find = self.find.as_ref()?;
-        let editor = self.documents[self.active?].editor.read(cx);
+        let editor = self.documents[self.active?].editor()?.read(cx);
         let (current, count) = editor.find_position();
         let icon = |id: &'static str, name: &'static str| {
             div()

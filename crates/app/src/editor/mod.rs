@@ -152,6 +152,17 @@ impl Editor {
         this
     }
 
+    /// Several lines of text without any help.
+    pub fn plain(text: String, fonts: Fonts, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::new(text, true, "".into(), fonts, cx);
+        this.assist = Math {
+            menu: false,
+            auto_brackets: false,
+            ..Math::default()
+        };
+        this
+    }
+
     pub fn input(placeholder: &'static str, fonts: Fonts, cx: &mut Context<Self>) -> Self {
         Self::new(String::new(), false, placeholder.into(), fonts, cx)
     }

@@ -1,6 +1,7 @@
 //! Native markdown notes.
 
 mod assets;
+mod canvas;
 mod code;
 mod document;
 mod editor;

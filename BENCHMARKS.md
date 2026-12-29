@@ -52,3 +52,17 @@ Stejný postup, živý náhled zapnutý.
 | Nabídka ve vzorci (vývojový build, 1 běh) | < 50 ms | nejhůř 18,2 ms |
 | CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
 | RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 95 / 61, 97 / 63, 112 / 78 MB |
+
+## Fáze 4 (2026-12-29, 94e1089)
+
+Stejný postup. První snímek tentokrát kolísal u všech starších buildů mezi 140 a 310 ms podle stavu
+stroje, takže rozdíl proti fázi 3 není z aplikace. Pozdější strom ano: čekal na načtení úkolů.
+Opraveno ve fázi 5.
+
+| Metrika | Cíl | Naměřeno |
+|---|---|---|
+| První snímek, teplá cache (5 běhů) | < 500 ms | 284–294 ms |
+| Načtený strom, teplá cache (5 běhů) | < 500 ms | 520–1022 ms |
+| Psaní uprostřed 5 000 řádků (66 vstupů) | < 16 ms | medián 3,1 ms, p95 3,8 ms, nejhůř 6,1 ms |
+| CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
+| RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 99 / 69, 101 / 71, 117 / 88 MB |
