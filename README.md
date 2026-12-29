@@ -21,12 +21,18 @@ devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 | Ctrl+W | zavřít záložku | `close_tab` |
 | Ctrl+Tab, Ctrl+Shift+Tab | další, předchozí záložka | `next_tab`, `previous_tab` |
 | Ctrl+S | uložit hned (jinak se ukládá samo) | `save` |
+| Ctrl+Shift+S | synchronizovat hned | `sync_now` |
 | F2, Delete ve stromu | přejmenovat, přesunout do koše | `rename`, `trash` |
 | Ctrl+Q | konec | `quit` |
 
 Názvy ostatních akcí jsou v `crates/app/src/keymap.rs`.
 
 Barvu složky a ikonu složky nebo souboru nastavíš pravým tlačítkem ve stromu.
+
+## Git
+
+Je-li složka v git repozitáři, aplikace její změny sama commituje a odesílá. Stav je vpravo dole, kliknutí ukáže log.
+Nikdy nedělá force push ani neřeší konflikty; při kolizi se zastaví a řekne to. Vypne se přes `enabled = false`.
 
 ## Konfigurace
 
@@ -39,6 +45,13 @@ ui_font_family = "JetBrains Mono"
 code_font_family = "JetBrains Mono"
 font_size = 16.0
 autosave_ms = 1000
+
+terminal = "foot"                    # jinak $TERMINAL a obvyklé programy
+
+[sync]
+enabled = true
+delay_s = 60                         # commit a push po poslední změně
+max_delay_s = 600                    # nejdéle při nepřetržité práci
 
 [keys]
 quick_open = "ctrl-o"

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -17,6 +17,7 @@ use notes_core::disk::{self, Fingerprint, SaveError};
 use notes_core::links::{self, RenamePlan};
 use notes_core::vault::{self, FileKind, Vault, file_kind};
 use notes_core::watch::{self, Change, Watcher};
+use notes_sync::{Blocked, Engine, Options, State, Status, WorkTreeLock};
 
 use crate::assets::icon;
 use crate::document::{self, Conflict, DiskChange, DiskState, Document};
@@ -24,6 +25,7 @@ use crate::editor::{Editor, EditorEvent, Fonts};
 use crate::keymap::*;
 use crate::palette::{Palette, PaletteEvent};
 use crate::search_panel::{SearchEvent, SearchPanel};
+use crate::sync_view;
 use crate::theme::{self, color};
 use crate::timing;
 use crate::tree::{Tree, TreeEvent};
@@ -32,6 +34,7 @@ use crate::ui;
 /// Below this width the sidebar covers the note instead of squeezing it.
 const NARROW: f32 = 640.;
 const TOP_BAR: f32 = 40.;
+const CLOSING_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sidebar {
@@ -56,6 +59,9 @@ enum Modal {
     ConfirmRename(RenamePlan),
     /// Closing would lose changes that collide with the file on disk.
     ConfirmDiscard(Option<EntityId>),
+    SyncLog,
+    /// The last commit and push are running.
+    Closing,
 }
 
 pub struct Workspace {
@@ -81,6 +87,10 @@ pub struct Workspace {
     focus: FocusHandle,
     /// Focused while a dialog without an input is open.
     modal_focus: FocusHandle,
+    sync: Option<Engine>,
+    sync_status: Option<Status>,
+    work_tree: WorkTreeLock,
+    closing: bool,
     _watcher: Option<Watcher>,
     _subscriptions: Vec<Subscription>,
 }
@@ -152,10 +162,22 @@ impl Workspace {
             message: problems.first().cloned().map(SharedString::from),
             focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
+            sync: None,
+            sync_status: None,
+            work_tree: WorkTreeLock::default(),
+            closing: false,
             _watcher: None,
             _subscriptions: subscriptions,
         };
         this.focus.focus(window, cx);
+        // A click on an empty place must not take the keyboard from the note.
+        let subscription = cx.on_focus(&this.focus.clone(), window, |this, window, cx| {
+            if this.active.is_some() && this.modal.is_none() {
+                this.focus_editor(window, cx);
+            }
+        });
+        this._subscriptions.push(subscription);
+        this.start_sync(cx);
         this.watch(cx);
         this.rescan(cx);
         this.restore(session, window, cx);
@@ -172,6 +194,66 @@ impl Workspace {
             .unwrap_or(path)
             .to_string_lossy()
             .into_owned()
+    }
+
+    // Synchronization.
+
+    fn start_sync(&mut self, cx: &mut Context<Self>) {
+        let config = &self.config.sync;
+        if !config.enabled {
+            return;
+        }
+        let options = Options {
+            delay: Duration::from_secs(config.delay_s),
+            max_delay: Duration::from_secs(config.max_delay_s),
+            ..Options::default()
+        };
+        let (sender, mut receiver) = mpsc::unbounded();
+        let engine = Engine::start(
+            self.vault.work_root.clone(),
+            options,
+            self.work_tree.clone(),
+            move |status| {
+                let _ = sender.unbounded_send(status);
+            },
+        );
+        match engine {
+            Ok(engine) => self.sync = Some(engine),
+            Err(error) => return self.show(format!("Synchronizace neběží: {error}"), cx),
+        }
+        cx.spawn(async move |this, cx| {
+            while let Some(status) = receiver.next().await {
+                let result = this.update(cx, |this, cx| {
+                    this.sync_status = Some(status);
+                    cx.notify();
+                });
+                if result.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn files_changed(&self) {
+        if let Some(sync) = &self.sync {
+            sync.changed();
+        }
+    }
+
+    fn sync_now(&mut self, cx: &mut Context<Self>) {
+        self.flush_all(cx);
+        if let Some(sync) = &self.sync {
+            sync.sync_now();
+        }
+    }
+
+    fn open_terminal(&mut self, cx: &mut Context<Self>) {
+        let root = self.sync_status.as_ref().and_then(|s| s.root.clone());
+        let root = root.unwrap_or_else(|| self.vault.work_root.clone());
+        if let Err(error) = sync_view::open_terminal(self.config.terminal.as_deref(), &root) {
+            self.show(error, cx);
+        }
     }
 
     // Tree and changes on disk.
@@ -196,6 +278,7 @@ impl Workspace {
             }
             while let Some(change) = receiver.next().await {
                 let result = this.update(cx, |this, cx| {
+                    this.files_changed();
                     this.rescan(cx);
                     match change {
                         Change::Paths(paths) => this.check_documents(Some(paths), cx),
@@ -249,7 +332,11 @@ impl Workspace {
             .spawn(async move { Appearance::update(&root, change) });
         cx.spawn(async move |this, cx| {
             let result = update.await;
-            let _ = this.update(cx, |this, cx| this.on_appearance(result, cx));
+            let _ = this.update(cx, |this, cx| {
+                // The watcher does not report hidden folders.
+                this.files_changed();
+                this.on_appearance(result, cx);
+            });
         })
         .detach();
     }
@@ -536,6 +623,7 @@ impl Workspace {
         self.documents.push(Document {
             path: path.clone(),
             disk: Arc::new(Mutex::new(DiskState {
+                work_tree: self.work_tree.clone(),
                 path,
                 fingerprint,
                 revision: 0,
@@ -670,14 +758,44 @@ impl Workspace {
 
     /// Returns whether the window may close.
     fn try_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.closing {
+            // The second request does not want to wait.
+            return true;
+        }
         if !self.flush_all(cx) {
             self.modal = Some(Modal::ConfirmDiscard(None));
             self.modal_focus.focus(window, cx);
             cx.notify();
             return false;
         }
+        self.finish(window, cx)
+    }
+
+    /// Lets the last commit and push run before the end.
+    fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.save_session(cx);
-        true
+        let is_repository = self
+            .sync_status
+            .as_ref()
+            .is_none_or(|status| status.state != State::Off);
+        let Some(sync) = self.sync.as_ref().filter(|_| is_repository) else {
+            return true;
+        };
+        self.closing = true;
+        let done = sync.close(CLOSING_LIMIT);
+        let wait = cx.background_executor().spawn(async move {
+            // The commit itself is not limited, but something could get stuck.
+            let _ = done.recv_timeout(CLOSING_LIMIT * 4);
+        });
+        cx.spawn(async move |_, cx| {
+            wait.await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+        self.modal = Some(Modal::Closing);
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+        false
     }
 
     // Search and quick open.
@@ -833,9 +951,12 @@ impl Workspace {
                 }
             }
             Some(Modal::ConfirmDiscard(None)) => {
-                self.save_session(cx);
-                cx.quit();
+                if self.finish(window, cx) {
+                    cx.quit();
+                }
             }
+            Some(Modal::Closing) => cx.quit(),
+            Some(Modal::SyncLog) => self.focus_editor(window, cx),
             // The palette confirms by itself.
             other => self.modal = other,
         }
@@ -916,9 +1037,11 @@ impl Workspace {
         }
         let vault = self.vault.clone();
         let (from, to) = (plan.from.clone(), plan.to.clone());
-        let apply = cx
-            .background_executor()
-            .spawn(async move { links::apply_rename(&vault, &plan) });
+        let work_tree = self.work_tree.clone();
+        let apply = cx.background_executor().spawn(async move {
+            let _guard = work_tree.read().unwrap_or_else(PoisonError::into_inner);
+            links::apply_rename(&vault, &plan)
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = apply.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -970,9 +1093,13 @@ impl Workspace {
         }
         self.focus_editor(window, cx);
         let vault = self.vault.clone();
+        let work_tree = self.work_tree.clone();
         let trash = cx.background_executor().spawn({
             let path = path.clone();
-            async move { vault.trash(&path) }
+            async move {
+                let _guard = work_tree.read().unwrap_or_else(PoisonError::into_inner);
+                vault.trash(&path)
+            }
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = trash.await;
@@ -999,6 +1126,9 @@ impl Workspace {
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         self.modal = None;
         self.message = None;
         self.tree.update(cx, |tree, cx| tree.close_menu(cx));
@@ -1134,7 +1264,53 @@ impl Workspace {
         )
     }
 
-    fn render_status(&self, cx: &App) -> impl IntoElement + use<> {
+    /// Stays until the user deals with the repository.
+    fn render_blocked(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let State::Blocked(blocked) = &self.sync_status.as_ref()?.state else {
+            return None;
+        };
+        let text = match blocked {
+            Blocked::Diverged => {
+                "Synchronizace stojí: stejné místo se změnilo tady i na remote. Nic se neztratilo, \
+                 změny se dál commitují lokálně. Slouč je v terminálu (git pull --rebase) a zkus to znovu."
+                    .to_owned()
+            }
+            Blocked::InProgress(what) => format!(
+                "Synchronizace stojí: v repozitáři je rozdělaná operace ({what}). Dokonči ji nebo zruš."
+            ),
+            Blocked::DetachedHead => {
+                "Synchronizace stojí: repozitář není na žádné větvi.".to_owned()
+            }
+        };
+        Some(
+            div()
+                .flex_none()
+                .px_4()
+                .py_2()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .bg(color(theme::OVERLAY))
+                .border_b_1()
+                .border_color(color(theme::GOLD))
+                .child(div().flex_1().min_w(px(200.)).child(text))
+                .child(
+                    ui::button("terminal", "Otevřít terminál ve vaultu")
+                        .bg(color(theme::HIGHLIGHT))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.open_terminal(cx)),
+                        ),
+                )
+                .child(
+                    ui::button("sync-again", "Zkusit znovu")
+                        .bg(color(theme::HIGHLIGHT))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.sync_now(cx))),
+                ),
+        )
+    }
+
+    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let position = self.active.map(|ix| {
             let (line, column) = self.documents[ix].editor.read(cx).position();
             format!("{line}:{column}")
@@ -1175,6 +1351,22 @@ impl Workspace {
             )
             .children(position)
             .children(state)
+            .children(self.sync_status.as_ref().and_then(|status| {
+                let (text, text_color) = sync_view::summary(status)?;
+                Some(
+                    div()
+                        .id("sync")
+                        .cursor_pointer()
+                        .text_color(color(text_color))
+                        .hover(|style| style.text_color(color(theme::TEXT)))
+                        .child(text)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.modal = Some(Modal::SyncLog);
+                            this.modal_focus.focus(window, cx);
+                            cx.notify();
+                        })),
+                )
+            }))
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1291,6 +1483,34 @@ impl Workspace {
                     .child(buttons("Přejmenovat a opravit", cx))
                     .into_any_element()
             }
+            Modal::SyncLog => {
+                let status = self.sync_status.as_ref()?;
+                ui::dialog("Synchronizace")
+                    .max_w(px(760.))
+                    .child(sync_view::log(status))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(ui::button("sync-now", "Synchronizovat teď").on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.sync_now(cx)),
+                            ))
+                            .child(ui::primary_button("confirm", "Zavřít").on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.confirm(window, cx)
+                                }),
+                            )),
+                    )
+                    .into_any_element()
+            }
+            Modal::Closing => ui::dialog("Ukládám do gitu…")
+                .child("Okno se zavře samo, nejpozději za pár sekund. Co se nestihne odeslat, odejde příště.")
+                .child(div().flex().justify_end().child(
+                    ui::button("quit-now", "Zavřít hned")
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.quit())),
+                ))
+                .into_any_element(),
             Modal::ConfirmDiscard(_) => ui::dialog("Zahodit neuložené změny?")
                 .child(
                     "Některé změny nejde uložit, protože soubor na disku se mezitím změnil, \
@@ -1367,6 +1587,7 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .child(self.render_tabs(cx))
+            .children(self.render_blocked(cx))
             .children(self.active.and_then(|ix| self.render_conflict(ix, cx)))
             .child(match self.active {
                 Some(ix) => div()
@@ -1421,6 +1642,7 @@ impl Render for Workspace {
                     this.prompt(Prompt::NewNote { dir }, window, cx)
                 }))
                 .on_action(cx.listener(|this, _: &Save, _, cx| this.save_all(cx)))
+                .on_action(cx.listener(|this, _: &SyncNow, _, cx| this.sync_now(cx)))
                 .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                     if let Some(ix) = this.active {
                         this.close_tab(ix, window, cx)

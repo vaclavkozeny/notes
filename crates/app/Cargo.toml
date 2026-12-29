@@ -9,6 +9,8 @@ description = "Native markdown notes"
 [dependencies]
 notes-core = { path = "../core" }
 markdown = { path = "../markdown" }
+notes-sync = { path = "../sync" }
+jiff = "1.1"
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland"] }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland"] }
 futures = "0.3"

@@ -5,11 +5,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui::{App, Entity, Subscription, Task};
 use notes_core::disk::{self, Fingerprint, SaveError};
+use notes_sync::WorkTreeLock;
 
 use crate::editor::Editor;
 
 /// Shared with background writes; the lock keeps them in order.
 pub struct DiskState {
+    pub work_tree: WorkTreeLock,
     pub path: PathBuf,
     pub fingerprint: Fingerprint,
     /// Buffer revision that matches the file.
@@ -46,6 +48,8 @@ pub fn lock(state: &Mutex<DiskState>) -> std::sync::MutexGuard<'_, DiskState> {
 
 /// Writes one revision unless a newer one is already on disk.
 pub fn write(state: &Mutex<DiskState>, text: &str, revision: u64) -> Result<(), SaveError> {
+    let work_tree = lock(state).work_tree.clone();
+    let _guard = work_tree.read().unwrap_or_else(PoisonError::into_inner);
     let mut state = lock(state);
     if revision <= state.revision {
         return Ok(());
@@ -64,6 +68,8 @@ pub enum DiskChange {
 
 /// Compares the file with what we have last seen.
 pub fn check(state: &Mutex<DiskState>) -> DiskChange {
+    let work_tree = lock(state).work_tree.clone();
+    let _guard = work_tree.read().unwrap_or_else(PoisonError::into_inner);
     let state = lock(state);
     match disk::read_text(&state.path) {
         Ok(text) if Fingerprint::of(text.as_bytes()) == state.fingerprint => DiskChange::None,

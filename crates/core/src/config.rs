@@ -22,6 +22,9 @@ pub struct Config {
     pub code_font_family: String,
     pub font_size: f32,
     pub autosave_ms: u64,
+    pub sync: Sync,
+    /// Terminal program with arguments, otherwise a usual one is searched for.
+    pub terminal: Option<String>,
     /// Action name -> keystroke, e.g. `quick_open = "ctrl-o"`.
     pub keys: BTreeMap<String, String>,
 }
@@ -35,7 +38,30 @@ impl Default for Config {
             code_font_family: "JetBrains Mono".into(),
             font_size: 16.,
             autosave_ms: 1000,
+            sync: Sync::default(),
+            terminal: None,
             keys: BTreeMap::new(),
+        }
+    }
+}
+
+/// Automatic git synchronization.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sync {
+    pub enabled: bool,
+    /// Seconds from the last change to a commit.
+    pub delay_s: u64,
+    /// Longest time without a commit during uninterrupted work.
+    pub max_delay_s: u64,
+}
+
+impl Default for Sync {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            delay_s: 60,
+            max_delay_s: 600,
         }
     }
 }

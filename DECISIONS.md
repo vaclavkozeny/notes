@@ -80,3 +80,21 @@
 
 - Když compositor pošle modifikátory dřív než mapu kláves, `gpui` zpanikaří. Nastalo to jen v testu, kde byly
   pouze virtuální klávesnice.
+
+## Fáze 2
+
+- `crates/sync` (balíček `notes-sync`) nezná GPUI. Testy běží proti dočasnému bare repozitáři s náhradním `ssh`,
+  které umí být offline nebo se zaseknout.
+- Start jen stáhne a posune větev a odešle dřívější commity. Čerstvé změny počkají na svých 60 s. Když jsou
+  necommitnuté změny a remote je napřed, převezme se až po commitu.
+- Průběžný sync dělá rovnou push. Fetch a rebase následují, jen když ho remote odmítne.
+- Commituje se výslovný seznam souborů (`commit --only`), takže rozdělaný index mimo work root zůstane, jak byl.
+  Vynechávají se vnořené repozitáře a nedokončené dočasné zápisy.
+- Rebase je vždy bez autostash: jeho rozbalení by mohlo kolidovat s právě psanou poznámkou. Změny mimo work root
+  tak můžou rebase odložit, stav pak ukáže chybu gitu.
+- Po dobu, kdy git vyměňuje soubory, aplikace neukládá ani nečte otevřené poznámky (zámek `WorkTreeLock`).
+- Časový limit mají jen fetch a push (120 s). Commit a rebase se nikdy nezabíjejí.
+- Při zavírání se rebase nezačíná. Druhý požadavek na zavření nebo „Zavřít hned“ nečeká.
+- Větev bez upstreamu se commituje jen lokálně, aplikace upstream sama nenastavuje.
+- Opakování po chybě: 30 s, pak dvojnásobek až do 15 minut. Přihlašovací údaje v adresách se do logu nepíšou.
+- `git` bere aplikace z `PATH`, aby platilo uživatelovo nastavení, credential helpery a ssh.

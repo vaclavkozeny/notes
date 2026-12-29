@@ -6,6 +6,7 @@ mod editor;
 mod keymap;
 mod palette;
 mod search_panel;
+mod sync_view;
 mod theme;
 mod timing;
 mod tree;

@@ -55,6 +55,7 @@ actions!(
         ToggleSidebar,
         NewNote,
         Save,
+        SyncNow,
         CloseTab,
         NextTab,
         PreviousTab,
@@ -180,6 +181,7 @@ fn entries() -> Vec<Entry> {
         e("toggle_sidebar", &["ctrl-shift-l"], "", ToggleSidebar),
         e("new_note", &["ctrl-n"], "", NewNote),
         e("save", &["ctrl-s"], "", Save),
+        e("sync_now", &["ctrl-shift-s"], "", SyncNow),
         e("close_tab", &["ctrl-w"], "", CloseTab),
         e("next_tab", &["ctrl-tab", "ctrl-pagedown"], "", NextTab),
         e(
