@@ -107,3 +107,15 @@ s balíčkem fáze 6 (3 × 5 běhů každý) dalo u obou stejné dvě skupiny.
 | RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 116 / 86, 117 / 88, 132 / 102 MB |
 | Export `fixtures/export` (5 stránek) | – | 0,3 s |
 | RAM (RSS) po exportu | – | 158 MB |
+
+## Po připomínkách (2026-12-29, 713883c)
+
+Stejný postup, balíček z `nix build`.
+
+| Metrika | Cíl | Naměřeno |
+|---|---|---|
+| První snímek, teplá cache (10 běhů) | < 500 ms | 156–314 ms |
+| Načtený strom, teplá cache (10 běhů) | < 500 ms | 200–388 ms |
+| Psaní uprostřed 5 000 řádků (66 vstupů) | < 16 ms | medián 1,9 ms, p95 3,4 ms, nejhůř 6,1 ms |
+| CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
+| RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 105 / 71, 106 / 72, 122 / 88 MB |
