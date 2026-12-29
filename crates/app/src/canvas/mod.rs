@@ -134,9 +134,10 @@ impl Focusable for Canvas {
 
 /// Fonts of Excalidraw with letters of the same width are for code.
 fn font(fonts: &Fonts, family: i64) -> Font {
-    gpui::font(match family {
-        3 | 8 => fonts.code.clone(),
-        _ => fonts.text.clone(),
+    gpui::font(if drawing::figure::is_code(family) {
+        fonts.code.clone()
+    } else {
+        fonts.text.clone()
     })
 }
 
@@ -584,6 +585,8 @@ impl Render for Canvas {
                     .relative()
                     .overflow_hidden()
                     .bg(color(theme::PAPER))
+                    // Inside of the rounded border of the note.
+                    .rounded_b(px(theme::CORNER - 1.))
                     .child(self.render_area(cx))
                     .children(text),
             )

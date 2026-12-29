@@ -193,6 +193,9 @@ impl Editor {
             },
             ..Spec::default()
         };
+        if line == 0 {
+            spec.above = self.top;
+        }
         if info.role == Role::Code {
             spec.colors = self.code_colors(info.block, line);
         }
@@ -454,6 +457,8 @@ impl Editor {
                         } else {
                             px(0.)
                         };
+                        let empty = if visible.line == 0 { self.top } else { 0 };
+                        let above = above - px(empty as f32);
                         let block_box = BlockBox {
                             left,
                             right: width - right,

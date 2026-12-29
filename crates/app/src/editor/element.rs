@@ -189,6 +189,15 @@ impl EditorElement {
                             let _ = text.paint(position, height, TextAlign::Left, None, window, cx);
                         }
                         Content::Tab => {}
+                        Content::Bullet => {
+                            let side = snap(point(layout.text_height * 0.28, px(0.)), window).x;
+                            // In the middle of small letters.
+                            let middle = baseline - layout.text_height * 0.18;
+                            let place = snap(point(x, middle - side / 2.), window);
+                            let circle = Bounds::new(place, size(side, side));
+                            let color = theme::color(theme::SUBTLE);
+                            window.paint_quad(fill(circle, color).corner_radii(side / 2.));
+                        }
                         Content::Rule => {
                             let middle = top + row.top + row.height / 2.;
                             let line = Bounds::new(point(x, middle), size(fragment.width, px(1.)));

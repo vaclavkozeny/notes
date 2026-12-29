@@ -42,6 +42,9 @@ pub fn folder_color(name: &str) -> Option<u32> {
     found.map(|(_, value)| *value)
 }
 
+/// Radius of the area with a note, in pixels.
+pub const CORNER: f32 = 12.;
+
 /// Drawings are on white paper.
 pub const PAPER: u32 = 0xffffff;
 pub const INK: u32 = 0x1e1e1e;

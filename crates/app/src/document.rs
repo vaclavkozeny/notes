@@ -75,6 +75,8 @@ pub struct Document {
     pub saved_revision: u64,
     pub conflict: Option<Conflict>,
     pub autosave: Option<Task<()>>,
+    /// The tab does not close by accident.
+    pub is_pinned: bool,
     pub _subscription: Subscription,
 }
 

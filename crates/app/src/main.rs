@@ -15,6 +15,7 @@ mod palette;
 mod planner;
 mod search_panel;
 mod settings;
+mod status;
 mod sync_view;
 mod theme;
 mod timing;

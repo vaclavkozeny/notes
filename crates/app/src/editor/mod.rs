@@ -40,6 +40,7 @@ pub use view::LinkTarget;
 use view::{CodeCache, FoldKey, Hit};
 
 /// Room for the scroll bar.
+const TOP: u16 = 28;
 const RIGHT_MARGIN: Pixels = px(20.);
 
 #[derive(Debug, Clone)]
@@ -47,7 +48,7 @@ pub enum EditorEvent {
     Changed,
     Follow(LinkTarget),
     PasteImage(Image),
-    /// Shift and the wheel: the text should be bigger or smaller.
+    /// Ctrl and the wheel: the text should be bigger or smaller.
     Zoom(Pixels),
     DropFiles(Vec<PathBuf>),
 }
@@ -96,6 +97,8 @@ pub struct Editor {
     multiline: bool,
     placeholder: SharedString,
     fonts: Fonts,
+    /// Empty space above the first line, it scrolls away.
+    top: u16,
 
     /// Path of the note, links are relative to it.
     path: PathBuf,
@@ -152,6 +155,7 @@ impl Editor {
         this.path = path;
         this.media = media;
         this.live = live;
+        this.top = TOP;
         this
     }
 
@@ -189,6 +193,7 @@ impl Editor {
             multiline,
             placeholder,
             fonts,
+            top: 0,
             path: PathBuf::new(),
             media: Rc::default(),
             media_generation: 0,
@@ -1507,11 +1512,8 @@ impl Render for Editor {
                 if this.multiline {
                     let line = px(this.fonts.size * 1.55 * 3.);
                     let delta = event.delta.pixel_delta(line);
-                    if event.modifiers.shift {
-                        // Some systems turn the wheel to the side with Shift.
-                        let is_down = delta.y != px(0.);
-                        let delta = if is_down { delta.y } else { delta.x };
-                        return cx.emit(EditorEvent::Zoom(delta));
+                    if event.modifiers.control {
+                        return cx.emit(EditorEvent::Zoom(delta.y));
                     }
                     this.scroll_by(-delta.y, cx)
                 }

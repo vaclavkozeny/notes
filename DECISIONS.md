@@ -182,8 +182,19 @@
 - Tabulka se vykreslí, když v ní není kurzor; jinak je vidět její zdroj, stejně jako u vzorců a calloutů. Buňky navíc
   oproti hlavičce se neukážou (tak to má i GFM), ve zdroji zůstávají. O šířce sloupců rozhoduje prvních 300 řádků.
 - Vzorec v textu delší než řádek se zalomí za znaménkem nebo relací mimo závorky. Teprve co zalomit nejde, se zmenší.
-- Velikost vzorců a nadpisů je v procentech textu, takže Shift a kolečko mění všechno najednou. Export do PDF
+- Velikost vzorců a nadpisů je v procentech textu, takže Ctrl a kolečko mění všechno najednou. Export do PDF
   nastavený styl nepoužívá.
 - Barva stromu platí i pro lištu s kartami a stavový řádek. Text zůstává světlý, světlé pozadí tedy není vhodné.
 - Pravoúhlá šipka z Excalidrawu se přidáním bodu změní na obyčejnou lomenou, protože pravoúhlou by si Excalidraw
   při další úpravě přepočítal po svém. Připojení k tvarům zůstane. Dokud se neohne, nemění se.
+
+## Druhé připomínky po fázi 7
+
+- Vložené kresby a SVG se kreslí přesně v tolika pixelech, kolik zaberou na displeji. Dřív se zmenšovaly z většího
+  obrázku a čáry byly zubaté. Používají písma poznámek a systémová písma, emoji mají přednost z barevného písma.
+- Připnutá záložka zůstává na svém místě a nejde zavřít, dokud se neodepne (kliknutím na špendlík, z nabídky nebo
+  zkratkou). Při smazání souboru se zavře. Připnutí je v relaci, ne ve vaultu.
+- Záložky mají 180 px, při nedostatku místa se zužují do 72 px a pak se lišta posouvá.
+- Počet slov a znaků je bez vlastností na začátku a bez konců řádků, značky Markdownu se do znaků počítají. Slovo
+  obsahuje aspoň jedno písmeno nebo číslici. Počítá se na pozadí po krátké pauze v psaní, v úzkém okně se neukazuje.
+- Hodiny probudí aplikaci jednou za minutu.

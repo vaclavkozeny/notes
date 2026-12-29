@@ -70,6 +70,7 @@ actions!(
         Save,
         SyncNow,
         CloseTab,
+        PinTab,
         NextTab,
         PreviousTab,
         Quit,
@@ -233,6 +234,7 @@ fn entries() -> Vec<Entry> {
         e("save", &["ctrl-s"], "", Save),
         e("sync_now", &["ctrl-shift-s"], "", SyncNow),
         e("close_tab", &["ctrl-w"], "", CloseTab),
+        e("pin_tab", &["ctrl-shift-p"], "", PinTab),
         e("next_tab", &["ctrl-tab", "ctrl-pagedown"], "", NextTab),
         e(
             "previous_tab",
@@ -519,6 +521,7 @@ fn label(name: &str) -> &'static str {
         "save" => "Uložit",
         "sync_now" => "Synchronizovat",
         "close_tab" => "Zavřít záložku",
+        "pin_tab" => "Připnout nebo odepnout záložku",
         "next_tab" => "Další záložka",
         "previous_tab" => "Předchozí záložka",
         "quit" => "Konec",

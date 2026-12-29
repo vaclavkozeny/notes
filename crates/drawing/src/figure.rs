@@ -210,9 +210,29 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// A font and its part of the size above and below the baseline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Face {
+    pub family: String,
+    pub ascent: f64,
+    pub descent: f64,
+}
+
+/// For texts and for code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Faces {
+    pub text: Face,
+    pub code: Face,
+}
+
+/// Fonts of Excalidraw with letters of the same width.
+pub fn is_code(family: i64) -> bool {
+    matches!(family, 3 | 8)
+}
+
 /// The whole drawing as SVG on a white or transparent background. Texts stay
 /// texts.
-pub fn svg(scene: &Scene, is_white: bool, font: &str) -> String {
+pub fn svg(scene: &Scene, is_white: bool, faces: &Faces) -> String {
     let margin = 10.;
     let around = scene.bounds().unwrap_or(Rect {
         x: 0.,
@@ -267,8 +287,13 @@ pub fn svg(scene: &Scene, is_white: bool, font: &str) -> String {
             _ => (rect.x, "start"),
         };
         let height = text.size * text.line_height;
-        // Ascent and descent of Inter.
-        let baseline = (height - 1.21 * text.size) / 2. + 0.969 * text.size;
+        let face = if is_code(text.family) {
+            &faces.code
+        } else {
+            &faces.text
+        };
+        let font = escape(&face.family).replace('"', "&quot;");
+        let baseline = (height + (face.ascent - face.descent) * text.size) / 2.;
         let fill = paint("fill", faded(element.stroke, element.opacity));
         let _ = write!(
             out,
@@ -305,7 +330,16 @@ mod tests {
     #[test]
     fn background() {
         let scene = Scene::parse(&crate::format::empty_file()).unwrap();
-        assert!(svg(&scene, true, "Inter").contains(r##"fill="#fff""##));
-        assert!(!svg(&scene, false, "Inter").contains("rect"));
+        let face = Face {
+            family: "Inter".into(),
+            ascent: 1.,
+            descent: 0.2,
+        };
+        let faces = Faces {
+            text: face.clone(),
+            code: face,
+        };
+        assert!(svg(&scene, true, &faces).contains(r##"fill="#fff""##));
+        assert!(!svg(&scene, false, &faces).contains("rect"));
     }
 }

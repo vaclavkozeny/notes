@@ -554,6 +554,7 @@ impl Workspace {
 
     fn update_fonts(&mut self, cx: &mut Context<Self>) {
         (self.fonts, self.ui_fonts) = fonts(&self.config);
+        self.media.set_fonts(&self.fonts.text, &self.fonts.code);
         for document in &self.documents {
             let fonts = self.fonts.clone();
             match &document.view {
@@ -730,7 +731,7 @@ impl Workspace {
             Section::Sync => "Platí jen pro složku v git repozitáři.",
             Section::Keys if form.recording.is_some() => "Stiskni novou zkratku, Esc ji nemění.",
             Section::Keys => "Klikni na zkratku, kterou chceš změnit.",
-            Section::Look => "Velikost písma mění i Shift a kolečko myši nad poznámkou.",
+            Section::Look => "Velikost písma mění i Ctrl a kolečko myši nad poznámkou.",
             Section::Style => "Barva z nabídky se vloží do pole s kurzorem, × vrátí výchozí.",
             Section::Formulas => "",
         };

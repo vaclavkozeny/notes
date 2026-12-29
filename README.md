@@ -41,6 +41,7 @@ devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 | Ctrl+Shift+L | skrýt nebo zobrazit panel | `toggle_sidebar` |
 | Ctrl+N | nová poznámka | `new_note` |
 | Ctrl+W | zavřít záložku | `close_tab` |
+| Ctrl+Shift+P | připnout nebo odepnout záložku (jde i pravým tlačítkem) | `pin_tab` |
 | Ctrl+Tab, Ctrl+Shift+Tab | další, předchozí záložka | `next_tab`, `previous_tab` |
 | Ctrl+S | uložit hned (jinak se ukládá samo) | `save` |
 | Ctrl+E | živý náhled / čistý zdroj | `toggle_preview` |
@@ -61,7 +62,7 @@ devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 
 Všechny akce jsou v nastavení na kartě Zkratky, tam jde každou změnit.
 
-Velikost textu poznámek mění Shift a kolečko myši.
+Velikost textu poznámek mění Ctrl a kolečko myši.
 
 Barvu složky a ikonu složky nebo souboru nastavíš pravým tlačítkem ve stromu.
 

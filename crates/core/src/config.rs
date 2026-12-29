@@ -277,6 +277,7 @@ fn apply(text: &str, changes: &[Change]) -> Result<(Config, String), String> {
 pub struct Session {
     pub vault: Option<PathBuf>,
     pub tabs: Vec<PathBuf>,
+    pub pinned: Vec<PathBuf>,
     pub active: Option<PathBuf>,
     pub expanded: Vec<PathBuf>,
     /// The calendar or kanban was open instead of a note.

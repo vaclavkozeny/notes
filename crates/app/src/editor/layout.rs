@@ -21,7 +21,7 @@ use notes_core::links::LinkKind;
 
 use crate::code::LineColors;
 use crate::math::Formula;
-use crate::media::{Media, PictureState};
+use crate::media::{Media, PictureState, natural_width};
 use crate::theme::{self, color};
 
 pub const LINE_HEIGHT: f32 = 1.55;
@@ -120,6 +120,7 @@ pub enum Content {
     Label(Box<ShapedLine>),
     Tab,
     Checkbox(bool),
+    Bullet,
     Rule,
     Image {
         image: Arc<RenderImage>,
@@ -644,9 +645,8 @@ impl<'a> Builder<'a> {
             Kind::Text => self.words(source, &piece.style, None),
             Kind::Hidden => {}
             Kind::Bullet => {
-                let line = self.shape_text("•", &piece.style, Some(color(theme::SUBTLE)));
                 let width = self.space * 2.;
-                self.replaced(source, width, Content::Label(Box::new(line)));
+                self.replaced(source, width, Content::Bullet);
             }
             Kind::Checkbox(done) => {
                 let width = self.size * 1.5;
@@ -780,20 +780,27 @@ impl<'a> Builder<'a> {
         };
         let available = (self.max - self.indent).max(px(20.));
         let wanted = width.map_or(available, |w| px(w as f32).min(available));
-        let device = (f32::from(wanted) * self.scale()).ceil() as u32;
+        let device = (f32::from(wanted) * self.scale()).floor().max(1.) as u32;
+        let natural = width.is_none().then(|| self.scale());
         let media = self.env.media;
         let state = match media.resolve(target, kind, self.env.source) {
-            Some(path) => media.picture(&path, device),
+            Some(path) => media.picture(&path, device, natural),
             None => PictureState::Failed("soubor nenalezen".into()),
         };
         let (label, label_color) = match state {
             PictureState::Ready(picture) => {
-                let width = if width.is_some() {
-                    wanted
-                } else {
-                    px(picture.width).min(available)
+                // Pixels of the picture and of the screen should be the same.
+                let device = match natural {
+                    Some(scale) => natural_width(picture.width, scale).min(device),
+                    None => device,
                 };
-                let height = self.snap(width * (picture.height / picture.width));
+                let width = self.logical(device);
+                let size = picture.image.size(0);
+                let height = if size.width.0 as u32 == device {
+                    self.logical(size.height.0 as u32)
+                } else {
+                    self.snap(width * (picture.height / picture.width))
+                };
                 let content = Content::Image {
                     image: picture.image,
                     height,

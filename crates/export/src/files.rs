@@ -5,6 +5,7 @@ use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
+use drawing::figure::{Face, Faces, svg};
 use drawing::scene::Scene;
 use image::{ImageDecoder, ImageFormat, ImageReader};
 use notes_core::vault::{FileKind, file_kind};
@@ -26,7 +27,7 @@ pub struct Picture {
     pub height: f64,
 }
 
-pub fn picture(path: &Path, font: &str) -> Result<Picture, String> {
+pub fn picture(path: &Path, font: &str, code_font: &str) -> Result<Picture, String> {
     let data = std::fs::read(path).map_err(|error| error.to_string())?;
     let is_svg = path
         .extension()
@@ -34,7 +35,17 @@ pub fn picture(path: &Path, font: &str) -> Result<Picture, String> {
     if file_kind(path) == FileKind::Drawing {
         let text = String::from_utf8(data).map_err(|error| error.to_string())?;
         let scene = Scene::parse(&text).map_err(|error| error.to_string())?;
-        return vector(drawing::figure::svg(&scene, false, font).into_bytes());
+        // Metrics of the fonts that come with the application.
+        let face = |family: &str, ascent, descent| Face {
+            family: family.into(),
+            ascent,
+            descent,
+        };
+        let faces = Faces {
+            text: face(font, 0.969, 0.242),
+            code: face(code_font, 1.02, 0.3),
+        };
+        return vector(svg(&scene, false, &faces).into_bytes());
     }
     if is_svg { vector(data) } else { bitmap(data) }
 }

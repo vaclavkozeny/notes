@@ -10,8 +10,9 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, ClickEvent, Context, Entity, EntityId, FocusHandle, Focusable, MouseButton, Render,
-    ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
+    App, ClickEvent, Context, Entity, EntityId, FocusHandle, Focusable, MouseButton,
+    MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Subscription, Window,
+    anchored, deferred, div, prelude::*, px,
 };
 use jiff::ZonedDateTime;
 use notes_core::appearance::Appearance;
@@ -38,6 +39,7 @@ use crate::palette::{Palette, PaletteEvent};
 use crate::planner::{Job, Mode, Planner};
 use crate::search_panel::{SearchEvent, SearchPanel};
 use crate::settings::{SettingsForm, Zoom};
+use crate::status::{self, Counts};
 use crate::sync_view;
 use crate::theme::{self, color};
 use crate::timing;
@@ -47,6 +49,10 @@ use crate::ui;
 /// Below this width the sidebar covers the note instead of squeezing it.
 const NARROW: f32 = 640.;
 const TOP_BAR: f32 = 40.;
+/// Strip beside the note in the color of the bars.
+const EDGE: f32 = 8.;
+const TAB: f32 = 180.;
+const SMALLEST_TAB: f32 = 72.;
 const CLOSING_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +117,9 @@ pub struct Workspace {
     pub(crate) narrow: bool,
     pub(crate) modal: Option<Modal>,
     pub(crate) zoom: Zoom,
+    pub(crate) counts: Counts,
+    /// Tab with an open menu and its place.
+    tab_menu: Option<(EntityId, Point<Pixels>)>,
     pub(crate) message: Option<SharedString>,
     /// Focused when there is no open note.
     focus: FocusHandle,
@@ -197,6 +206,8 @@ impl Workspace {
             narrow: false,
             modal: None,
             zoom: Zoom::default(),
+            counts: Counts::default(),
+            tab_menu: None,
             message: problems.first().cloned().map(SharedString::from),
             focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
@@ -231,6 +242,8 @@ impl Workspace {
         cx.background_executor()
             .spawn(async { math_commands::COMMANDS.len() })
             .detach();
+        this.media.set_fonts(&this.fonts.text, &this.fonts.code);
+        this.start_clock(cx);
         this.start_sync(cx);
         this.watch(cx);
         this.rescan(cx);
@@ -806,6 +819,7 @@ impl Workspace {
             saved_revision: 0,
             conflict: None,
             autosave: None,
+            is_pinned: false,
             view,
             _subscription: subscription,
         });
@@ -862,7 +876,19 @@ impl Workspace {
         }
     }
 
+    fn toggle_pin(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let document = &mut self.documents[ix];
+        document.is_pinned = !document.is_pinned;
+        self.tab_menu = None;
+        self.save_session(cx);
+        cx.notify();
+    }
+
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_menu = None;
+        if self.documents[ix].is_pinned {
+            return self.show("Záložka je připnutá, nejdřív ji odepni.", cx);
+        }
         if self.flush(ix, cx) {
             self.remove_tab(ix, window, cx);
         } else {
@@ -910,16 +936,18 @@ impl Workspace {
                 .filter(|path| is_document(path))
                 .filter_map(|path| Some((document::load(&path).ok()?, path)))
                 .collect();
-            (texts, session.active)
+            (texts, session.active, session.pinned)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (texts, active) = read.await;
+            let (texts, active, pinned) = read.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 for (text, path) in texts {
                     if path.starts_with(&this.vault.work_root)
                         && !this.documents.iter().any(|d| d.path == path)
                     {
-                        this.add_document(path, text, window, cx);
+                        let is_pinned = pinned.contains(&path);
+                        let ix = this.add_document(path, text, window, cx);
+                        this.documents[ix].is_pinned = is_pinned;
                     }
                 }
                 if this.active.is_none() && !this.documents.is_empty() {
@@ -945,6 +973,10 @@ impl Workspace {
         let session = Session {
             vault: Some(self.vault.work_root.clone()),
             tabs: self.documents.iter().map(|d| d.path.clone()).collect(),
+            pinned: (self.documents.iter())
+                .filter(|document| document.is_pinned)
+                .map(|document| document.path.clone())
+                .collect(),
             active: self.active.map(|ix| self.documents[ix].path.clone()),
             expanded,
             planner_open: self.planner.read(cx).visible,
@@ -1367,6 +1399,7 @@ impl Workspace {
         }
         self.modal = None;
         self.message = None;
+        self.tab_menu = None;
         self.tree.update(cx, |tree, cx| tree.close_menu(cx));
         self.focus_editor(window, cx);
         cx.notify();
@@ -1430,11 +1463,15 @@ impl Workspace {
                     document.is_dirty(cx).then_some(theme::GOLD)
                 };
                 let group = SharedString::from(format!("tab-{ix}"));
+                let id = document.id();
+                let is_pinned = document.is_pinned;
                 div()
                     .id(("tab", ix))
                     .group(group.clone())
-                    .flex_none()
-                    .max_w(px(220.))
+                    // Tabs get narrower when there are too many of them.
+                    .flex_shrink(1.)
+                    .w(px(TAB))
+                    .min_w(px(SMALLEST_TAB))
                     .h(px(28.))
                     .pl_3()
                     .pr_1()
@@ -1455,7 +1492,13 @@ impl Workspace {
                             div.hover(|style| style.bg(color(theme::OVERLAY)))
                         }
                     })
-                    .child(div().min_w_0().truncate().child(title(&document.path)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(title(&document.path)),
+                    )
                     .child(
                         div()
                             .id(("close", ix))
@@ -1467,6 +1510,10 @@ impl Workspace {
                             .rounded_sm()
                             .hover(|style| style.bg(color(theme::MUTED)))
                             .child(match marker {
+                                _ if is_pinned => {
+                                    icon("pin", 13., color(marker.unwrap_or(theme::IRIS)))
+                                        .into_any_element()
+                                }
                                 Some(marker) => div()
                                     .size(px(8.))
                                     .rounded_full()
@@ -1480,7 +1527,11 @@ impl Workspace {
                             })
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
-                                this.close_tab(ix, window, cx)
+                                if is_pinned {
+                                    this.toggle_pin(ix, cx)
+                                } else {
+                                    this.close_tab(ix, window, cx)
+                                }
                             })),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1490,7 +1541,54 @@ impl Workspace {
                         MouseButton::Middle,
                         cx.listener(move |this, _, window, cx| this.close_tab(ix, window, cx)),
                     )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.tab_menu = Some((id, event.position));
+                            cx.notify();
+                        }),
+                    )
             }))
+    }
+
+    fn render_tab_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (id, position) = self.tab_menu?;
+        let ix = self.document_index(id)?;
+        let item = |name: &'static str, label: &'static str| {
+            div()
+                .id(name)
+                .px_3()
+                .py_1()
+                .cursor_pointer()
+                .hover(|style| style.bg(color(theme::HIGHLIGHT)))
+                .child(label)
+        };
+        let is_pinned = self.documents[ix].is_pinned;
+        let pin = if is_pinned { "Odepnout" } else { "Připnout" };
+        let menu =
+            div()
+                .id("tab-menu")
+                .occlude()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(color(theme::HIGHLIGHT))
+                .bg(color(theme::SURFACE))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.tab_menu = None;
+                    cx.notify();
+                }))
+                .child(item("pin", pin).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_pin(ix, cx)),
+                ))
+                .when(!is_pinned, |menu| {
+                    menu.child(item("close", "Zavřít").on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| this.close_tab(ix, window, cx),
+                    )))
+                });
+        Some(deferred(
+            anchored().position(position).snap_to_window().child(menu),
+        ))
     }
 
     fn render_conflict(
@@ -1582,7 +1680,7 @@ impl Workspace {
         )
     }
 
-    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_status(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let shown = self.note_shown(cx);
         let position = shown.and_then(|ix| {
             let (line, column) = self.documents[ix].editor()?.read(cx).position();
@@ -1598,17 +1696,23 @@ impl Workspace {
                 "uloženo"
             }
         });
+        let counts = shown.filter(|_| !self.narrow);
+        let counts = counts.and_then(|ix| self.counts(ix, cx));
+        let counts = counts.map(|(words, characters)| {
+            let words = ui::plural(words, "slovo", "slova", "slov");
+            let characters = ui::plural(characters, "znak", "znaky", "znaků");
+            [words, characters].map(|text| div().flex_none().child(text))
+        });
         let path = shown
             .map(|ix| self.relative(&self.documents[ix].path))
             .unwrap_or_default();
         div()
             .flex_none()
-            .h(px(24.))
-            .px_3()
+            .h(px(32.))
+            .px_4()
             .flex()
             .items_center()
             .gap_4()
-            .text_xs()
             .bg(color(theme::chosen(
                 &self.config.style.sidebar,
                 theme::SURFACE,
@@ -1624,6 +1728,7 @@ impl Workspace {
                         None => div.child(path),
                     }),
             )
+            .children(counts.into_iter().flatten())
             .children(position)
             .children(state)
             .children(self.sync_status.as_ref().and_then(|status| {
@@ -1644,12 +1749,18 @@ impl Workspace {
             }))
             .child(
                 div()
+                    .flex_none()
+                    .text_color(color(theme::SUBTLE))
+                    .child(status::time()),
+            )
+            .child(
+                div()
                     .id("settings")
                     .p(px(3.))
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|style| style.bg(color(theme::OVERLAY)))
-                    .child(icon("settings", 14., color(theme::MUTED)))
+                    .child(icon("settings", 16., color(theme::MUTED)))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.show_settings(window, cx)
                     })),
@@ -1694,8 +1805,6 @@ impl Workspace {
                 &self.config.style.sidebar,
                 theme::SURFACE,
             )))
-            .border_r_1()
-            .border_color(color(theme::OVERLAY))
             .child(
                 div()
                     .flex_none()
@@ -1934,6 +2043,8 @@ impl Render for Workspace {
         let sidebar = self
             .sidebar_visible
             .then(|| self.render_sidebar(cx).into_any_element());
+        // In a narrow window the sidebar lies over the note.
+        let has_sidebar = sidebar.is_some() && !narrow;
         let main = div()
             .flex_1()
             .min_w_0()
@@ -1944,31 +2055,43 @@ impl Render for Workspace {
             .children(self.render_blocked(cx))
             .children(shown.and_then(|ix| self.render_conflict(ix, cx)))
             .children(shown.and_then(|_| self.render_find(cx)))
-            .child(match shown {
-                Some(ix) => div()
+            .child(
+                div()
                     .flex_1()
                     .min_h_0()
-                    .when(self.documents[ix].editor().is_some(), |div| {
-                        div.pl(px(if narrow { 20. } else { 56. })).pt_2()
-                    })
-                    .child(self.documents[ix].element()),
-                None if has_planner => div().flex_1().min_h_0().child(self.planner.clone()),
-                None => div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(color(theme::MUTED))
-                    .child("Ctrl+P otevře poznámku, Ctrl+N vytvoří novou"),
-            });
+                    .mr(px(EDGE))
+                    .when(!has_sidebar, |div| div.ml(px(EDGE)))
+                    .overflow_hidden()
+                    .rounded(px(theme::CORNER))
+                    .border_1()
+                    .border_color(color(theme::OVERLAY))
+                    .bg(color(theme::chosen(
+                        &self.config.style.background,
+                        theme::BASE,
+                    )))
+                    .map(|area| match shown {
+                        Some(ix) => area
+                            .when(self.documents[ix].editor().is_some(), |area| {
+                                area.pl(px(if narrow { 20. } else { 56. }))
+                            })
+                            .child(self.documents[ix].element()),
+                        None if has_planner => area.child(self.planner.clone()),
+                        None => area
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(color(theme::MUTED))
+                            .child("Ctrl+P otevře poznámku, Ctrl+N vytvoří novou"),
+                    }),
+            );
         div()
             .size_full()
             .relative()
             .flex()
             .flex_col()
             .bg(color(theme::chosen(
-                &self.config.style.background,
-                theme::BASE,
+                &self.config.style.sidebar,
+                theme::SURFACE,
             )))
             .text_color(color(theme::TEXT))
             .text_size(px(13.))
@@ -2050,6 +2173,11 @@ impl Render for Workspace {
                         this.close_tab(ix, window, cx)
                     }
                 }))
+                .on_action(cx.listener(|this, _: &PinTab, _, cx| {
+                    if let Some(ix) = this.note_shown(cx) {
+                        this.toggle_pin(ix, cx)
+                    }
+                }))
                 .on_action(
                     cx.listener(|this, _: &NextTab, window, cx| this.switch_tab(1, window, cx)),
                 )
@@ -2089,6 +2217,7 @@ impl Render for Workspace {
                 }
             }))
             .child(self.render_status(cx))
+            .children(self.render_tab_menu(cx))
             .children(self.render_modal(cx))
     }
 }

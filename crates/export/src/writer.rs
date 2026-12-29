@@ -479,7 +479,7 @@ impl Writer<'_> {
         if !self.pictures.contains_key(&key) {
             let result = (self.note.find)(name, kind)
                 .ok_or_else(|| "soubor nenalezen".to_owned())
-                .and_then(|path| files::picture(&path, self.note.font))
+                .and_then(|path| files::picture(&path, self.note.font, self.note.code_font))
                 .map(|picture| {
                     let path = self.add_file(picture.extension, picture.data);
                     (path, picture.width, picture.height)
