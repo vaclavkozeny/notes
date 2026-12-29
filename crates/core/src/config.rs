@@ -137,6 +137,33 @@ pub struct Session {
     pub planner: String,
     /// How often commands in formulas were used.
     pub math_usage: BTreeMap<String, u32>,
+    pub export: ExportChoice,
+}
+
+/// The last choices in the dialog for PDF.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportChoice {
+    /// Empty before the first export.
+    pub dir: PathBuf,
+    pub paper: String,
+    pub margin_mm: f64,
+    pub font_size: f64,
+    pub page_numbers: bool,
+    pub title: bool,
+}
+
+impl Default for ExportChoice {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::new(),
+            paper: "A4".into(),
+            margin_mm: 20.,
+            font_size: 11.,
+            page_numbers: true,
+            title: true,
+        }
+    }
 }
 
 impl Session {

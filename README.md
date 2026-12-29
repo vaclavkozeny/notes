@@ -28,6 +28,7 @@ devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 | Ctrl+Shift+C, Ctrl+Shift+K | kalendář, kanban | `show_calendar`, `show_kanban` |
 | šipky, T, Ctrl+Z v kalendáři | předchozí a další období, dnešek, vrátit změnu | `previous_period`, `next_period`, `today`, `undo_task` |
 | Ctrl+Shift+N | nová kresba | `new_drawing` |
+| Ctrl+Shift+E | export poznámky do PDF | `export_pdf` |
 | V, R, D, O, A, L, T v kresbě | výběr, obdélník, kosočtverec, elipsa, šipka, čára, text | `tool_select`, `tool_rectangle`, `tool_diamond`, `tool_ellipse`, `tool_arrow`, `tool_line`, `tool_text` |
 | Ctrl+D, G, F v kresbě | duplikovat, mřížka, zobrazit vše | `duplicate`, `toggle_grid`, `zoom_fit` |
 | Ctrl+šipka nahoru/dolů, s Shiftem | vrstva výš/níž, úplně nahoru/dolů | `forward`, `backward`, `to_front`, `to_back` |
@@ -46,6 +47,11 @@ ukáže v poznámce náhled a klik kresbu otevře. Dvojklik na tvar píše text 
 u tvaru přichytí, s Ctrl ne. Kolečko posouvá, Ctrl+kolečko mění měřítko, prostřední tlačítko
 posouvá plátno, Shift drží směr nebo poměr stran. Obrázky, rámy a volná kresba zůstávají v souboru
 beze změny, ale nejdou tu upravovat.
+
+## Export do PDF
+
+Ctrl+Shift+E se zeptá na soubor, formát, okraje, velikost písma, čísla stránek a nadpis; volby si pamatuje.
+Výchozí složka je `~/Downloads`. Co se nepodaří zobrazit, má v PDF zástupný text a je v seznamu na konci.
 
 ## Git
 

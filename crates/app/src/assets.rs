@@ -124,13 +124,14 @@ pub fn icon(name: &'static str, size: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
-pub fn load_fonts(cx: &App) -> Result<()> {
+/// Fonts compiled into the program.
+pub fn font_files() -> [&'static [u8]; 8] {
     macro_rules! font {
         ($name:literal) => {
-            Cow::Borrowed(&include_bytes!(concat!("../assets/fonts/", $name, ".ttf"))[..])
+            include_bytes!(concat!("../assets/fonts/", $name, ".ttf"))
         };
     }
-    cx.text_system().add_fonts(vec![
+    [
         font!("Inter-Regular"),
         font!("Inter-Bold"),
         font!("Inter-Italic"),
@@ -139,7 +140,12 @@ pub fn load_fonts(cx: &App) -> Result<()> {
         font!("JetBrainsMono-Bold"),
         font!("JetBrainsMono-Italic"),
         font!("JetBrainsMono-BoldItalic"),
-    ])
+    ]
+}
+
+pub fn load_fonts(cx: &App) -> Result<()> {
+    let fonts = font_files().map(Cow::Borrowed);
+    cx.text_system().add_fonts(fonts.to_vec())
 }
 
 #[cfg(test)]

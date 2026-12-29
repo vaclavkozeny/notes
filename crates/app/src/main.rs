@@ -6,6 +6,7 @@ mod code;
 mod document;
 mod editor;
 mod embeds;
+mod export_view;
 mod keymap;
 mod math;
 mod math_commands;

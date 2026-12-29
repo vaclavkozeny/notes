@@ -154,3 +154,17 @@
 - Psaný text se do kresby zapíše po Esc, kliknutí vedle nebo při zavření záložky.
 - Vadnou kresbu na disku aplikace nikdy nepřepíše, ukáže konflikt.
 - Strom souborů nečeká na načtení úkolů; ve fázi 4 ho to zdržovalo asi o 230 ms.
+
+## Fáze 6
+
+- Vzorce v PDF kreslí RaTeX jako vektorové obrysy, stejně jako v editoru. Porovnání s MiTeX 0.2.7 na
+  `fixtures/export/vzorce.txt` a na příkazech z nabídky: RaTeX zvládl všech 26 vzorců, MiTeX 25 (chybí
+  `\ce`), navíc ztratil čáry v tabulce `array` a `\tag`. Z 686 příkazů nabídky jich MiTeX nezná 48.
+  Cena: text uvnitř vzorce nejde v PDF vybrat ani najít.
+- Markdown se převádí do Typstu a veškerý text jde do řetězců, takže nic v poznámce není příkaz Typstu.
+- Písma: vložená z aplikace (Inter, JetBrains Mono), jiná nastavená se hledají v systému.
+- Sbalené callouty se vytisknou rozbalené. Vložené poznámky a kresby, které nejsou obrázek, zůstanou textem.
+- Obrázky z webu se nestahují, na jejich místě je zástupný text.
+- Text se bere z editoru včetně změn, které ještě nejsou uložené.
+- Existující PDF se přepíše až po druhém potvrzení. Poslední volby jsou v `session.toml` v cache.
+- Kresba se samostatně neexportuje, jen vložená v poznámce.

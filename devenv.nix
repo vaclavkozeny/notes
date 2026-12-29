@@ -10,7 +10,7 @@ let
 in
 {
   packages = deps.toolchain ++ deps.nativeBuildInputs ++ deps.buildInputs
-    ++ (with pkgs; [ rust-analyzer git wl-clipboard ]);
+    ++ (with pkgs; [ rust-analyzer git wl-clipboard poppler-utils ]);
 
   env.LD_LIBRARY_PATH = lib.makeLibraryPath deps.runtimeLibs;
 

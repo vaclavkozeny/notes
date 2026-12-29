@@ -10,6 +10,7 @@ description = "Native markdown notes"
 notes-core = { path = "../core" }
 markdown = { path = "../markdown" }
 drawing = { path = "../drawing" }
+export = { path = "../export" }
 notes-sync = { path = "../sync" }
 jiff = "1.1"
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland"] }

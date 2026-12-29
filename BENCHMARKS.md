@@ -66,3 +66,15 @@ Opraveno ve fázi 5.
 | Psaní uprostřed 5 000 řádků (66 vstupů) | < 16 ms | medián 3,1 ms, p95 3,8 ms, nejhůř 6,1 ms |
 | CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
 | RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 99 / 69, 101 / 71, 117 / 88 MB |
+
+## Fáze 5 (2026-12-29, fd2d56a)
+
+Stejný postup. Strom už nečeká na úkoly, přibude 18–69 ms po prvním snímku. Kreslení RAM nezvedlo.
+
+| Metrika | Cíl | Naměřeno |
+|---|---|---|
+| První snímek, teplá cache (5 běhů) | < 500 ms | 160–300 ms |
+| Načtený strom, teplá cache (5 běhů) | < 500 ms | 179–361 ms |
+| Psaní uprostřed 5 000 řádků (67 vstupů) | < 16 ms | medián 3,1 ms, p95 3,9 ms, nejhůř 4,6 ms |
+| CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
+| RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 99 / 69, 101 / 71, 117 / 87 MB |

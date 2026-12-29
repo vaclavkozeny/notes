@@ -1,0 +1,26 @@
+e^{i\pi} + 1 = 0
+\int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}
+\sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6}
+\lim_{x \to 0} \frac{\sin x}{x} = 1
+\begin{pmatrix} a & b \\ c & d \end{pmatrix}^{-1} = \frac{1}{ad-bc} \begin{pmatrix} d & -b \\ -c & a \end{pmatrix}
+f(x) = \begin{cases} x^2 & \text{pro } x \ge 0 \\ -x & \text{jinak} \end{cases}
+\begin{aligned} a &= b + c \\ &= d + e + f \end{aligned}
+\vec{F} = m\vec{a}, \quad \hat{n} \times \mathbf{B}
+\nabla \cdot \mathbf{E} = \frac{\rho}{\varepsilon_0}
+\oint_{\partial S} \mathbf{B} \cdot d\boldsymbol{\ell} = \mu_0 I + \mu_0 \varepsilon_0 \frac{d\Phi_E}{dt}
+\binom{n}{k} = \frac{n!}{k!(n-k)!}
+\sqrt[3]{\frac{a^2 + b^2}{1 + \frac{1}{x}}}
+\left( \frac{\partial^2 u}{\partial x^2} \right)_{t} \left| \frac{a}{b} \right|
+\mathbb{R}, \mathcal{L}, \mathfrak{g}, \mathscr{F}, \mathrm{d}x
+A \cup B \cap C \setminus D \subseteq \emptyset
+\forall \varepsilon > 0 \; \exists \delta > 0 : |x - a| < \delta \implies |f(x) - f(a)| < \varepsilon
+\underbrace{1 + 2 + \dots + n}_{n \text{ členů}} = \overbrace{\frac{n(n+1)}{2}}^{\text{součet}}
+\overline{A \land B} \iff \overline{A} \lor \overline{B}
+x_{1,2} = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}
+\prod_{i=1}^{n} \left(1 + \frac{1}{i}\right) \xrightarrow{n \to \infty} \infty
+\begin{vmatrix} 1 & 2 & 3 \\ 4 & 5 & 6 \\ 7 & 8 & 9 \end{vmatrix} = 0
+\begin{array}{c|c} p & \neg p \\ \hline 1 & 0 \\ 0 & 1 \end{array}
+\color{red}{x} + \boxed{y = 2} \tag{1}
+\ce{2H2 + O2 -> 2H2O}
+\dot{x} + \ddot{y} = \tilde{z} \quad \widehat{ABC} = 90^\circ
+\int\limits_0^1 \!\!\! \iint_D f\,\mathrm{d}A \quad \operatorname{rank}(A) \bmod p

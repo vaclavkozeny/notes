@@ -673,7 +673,10 @@ mod tests {
         assert_eq!(shown("[a *b*](u(1).md) x", None), "a b x");
         assert_eq!(shown("![[o b.png|400]]", None), "<o b.png Some(400)>");
         assert_eq!(shown("![x|50x20](a/b.JPG)", None), "<a/b.JPG Some(50)>");
-        assert_eq!(shown("![[Kresba.excalidraw]]", None), "<Kresba.excalidraw None>");
+        assert_eq!(
+            shown("![[Kresba.excalidraw]]", None),
+            "<Kresba.excalidraw None>"
+        );
         assert_eq!(shown("![[a.png]]", Some(0)), "![[a.png]]");
         let line = "viz [t](http://x.cz/a), https://y.cz.";
         let links = project(line, Role::Text, 0, &live(None)).links;

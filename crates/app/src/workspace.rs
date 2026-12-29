@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use jiff::ZonedDateTime;
 use notes_core::appearance::Appearance;
 use notes_core::attachments;
 use notes_core::categories::Categories;
-use notes_core::config::{APP_NAME, Config, Session};
+use notes_core::config::{APP_NAME, Config, ExportChoice, Session};
 use notes_core::disk::{self, Fingerprint, SaveError};
 use notes_core::links::{self, LinkIndex, RenamePlan};
 use notes_core::tasks::{Fields, Index};
@@ -29,6 +30,7 @@ use crate::canvas::{Canvas, CanvasEvent};
 use crate::document::{self, Conflict, DiskChange, DiskState, Document, Loaded, View};
 use crate::editor::{Editor, Fonts};
 use crate::embeds::{self, FindBar, PendingImages};
+use crate::export_view::{self, ExportForm, ExportResult};
 use crate::keymap::*;
 use crate::math_commands;
 use crate::media::Media;
@@ -79,6 +81,10 @@ pub(crate) enum Modal {
     },
     /// The same for a new drawing.
     ConfirmDrawingFolder(PathBuf),
+    Export(ExportForm),
+    /// Set the flag to stop it.
+    Exporting(Arc<AtomicBool>),
+    Exported(ExportResult),
     SyncLog,
     /// The last commit and push are running.
     Closing,
@@ -122,6 +128,8 @@ pub struct Workspace {
     pub(crate) planner: Entity<Planner>,
     pub(crate) task_jobs: mpsc::UnboundedSender<Job>,
     task_index: Arc<Mutex<Index>>,
+    /// Last used options for PDF.
+    pub(crate) export: ExportChoice,
     /// The newest scan of the vault; results of older ones are ignored.
     scan: u64,
 }
@@ -209,6 +217,7 @@ impl Workspace {
             planner,
             task_jobs,
             task_index: Arc::default(),
+            export: session.export.clone(),
             scan: 0,
             _subscriptions: subscriptions,
         };
@@ -946,6 +955,7 @@ impl Workspace {
             planner_open: self.planner.read(cx).visible,
             planner: self.planner.read(cx).mode.name().into(),
             math_usage: self.media.math_usage().clone().into_iter().collect(),
+            export: self.export.clone(),
         };
         if let Err(error) = session.save() {
             eprintln!("session was not saved: {error}");
@@ -1124,7 +1134,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.modal.take() {
             Some(Modal::Prompt {
                 prompt,
@@ -1167,6 +1177,11 @@ impl Workspace {
             Some(Modal::ConfirmDrawingFolder(dir)) => {
                 self.focus_editor(window, cx);
                 self.create_drawing(dir, window, cx);
+            }
+            Some(Modal::Export(form)) => self.confirm_export(form, window, cx),
+            Some(Modal::Exported(result)) => {
+                self.focus_editor(window, cx);
+                self.open_exported(&result, cx);
             }
             Some(Modal::SyncLog) => self.focus_editor(window, cx),
             // The palette confirms by itself.
@@ -1343,12 +1358,15 @@ impl Workspace {
         .detach();
     }
 
-    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
             return;
         }
         if self.modal.is_none() && self.find.is_some() {
             self.close_find(cx);
+        }
+        if let Some(Modal::Exporting(flag)) = &self.modal {
+            export_view::cancel(flag);
         }
         self.modal = None;
         self.message = None;
@@ -1758,6 +1776,18 @@ impl Workspace {
                 ))
                 .child(buttons("Vytvořit", cx))
                 .into_any_element(),
+            Modal::Export(form) => {
+                let buttons = buttons("Exportovat", cx);
+                self.render_export(form, buttons, cx)
+            }
+            Modal::Exporting(_) => ui::dialog("Exportuji do PDF…")
+                .child(div().flex().justify_end().child(
+                    ui::button("cancel", "Zrušit").on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.cancel(window, cx)),
+                    ),
+                ))
+                .into_any_element(),
+            Modal::Exported(result) => self.render_exported(result, cx),
             Modal::SyncLog => {
                 let status = self.sync_status.as_ref()?;
                 ui::dialog("Synchronizace")
@@ -1838,7 +1868,7 @@ fn is_document(path: &Path) -> bool {
     matches!(file_kind(path), FileKind::Note | FileKind::Drawing)
 }
 
-fn title(path: &Path) -> String {
+pub(crate) fn title(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let name = name.strip_suffix(".md").unwrap_or(&name);
     name.strip_suffix(".excalidraw").unwrap_or(name).to_owned()
@@ -1927,6 +1957,9 @@ impl Render for Workspace {
                     let dir = this.tree.read(cx).target_dir();
                     this.prompt(Prompt::NewNote { dir }, window, cx)
                 }))
+                .on_action(
+                    cx.listener(|this, _: &ExportPdf, window, cx| this.show_export(window, cx)),
+                )
                 .on_action(
                     cx.listener(|this, _: &NewDrawing, window, cx| this.new_drawing(window, cx)),
                 )
