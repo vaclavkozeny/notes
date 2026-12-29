@@ -64,8 +64,16 @@
 - Pod 640 px šířky se postranní panel skryje a otevírá se přes poznámku.
 - Kurzor nebliká, aby okno v klidu nic nepřekreslovalo.
 - Hledání skončí po 5 000 řádcích a oznámí to.
-- Panely a rozměry se zatím nedají nastavit; konfigurace umí `vault`, písma, `autosave_ms` a `[keys]`.
+- Panely a rozměry se zatím nedají nastavit; konfigurace umí `vault`, písma (`font_family` poznámky, `ui_font_family` okolí, `code_font_family` kód), `font_size`, `autosave_ms` a `[keys]`.
 - Složka s poznámkami se zadává argumentem nebo v konfiguraci, jinak se otevře naposledy použitá.
+
+### Vzhled
+
+- Písma Inter 4.1 a JetBrains Mono 2.304 (OFL) i ikony Lucide 1.96.0 (ISC) jsou přímo v binárce, takže vzhled
+  nezávisí na nainstalovaných písmech.
+- Barvy složek a ikony se ukládají do `.notes/appearance.toml` ve work rootu, stejně jako kategorie úkolů, aby se
+  synchronizovaly. Soubor vznikne až při prvním nastavení. Barvy jsou jména z tématu, ne hodnoty. Přejmenování
+  a mazání v aplikaci nastavení přenese; při přejmenování mimo ni zůstane u staré cesty.
 
 ### Známé omezení gpui 0.3.0
 

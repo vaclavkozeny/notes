@@ -1,5 +1,6 @@
 //! Native markdown notes.
 
+mod assets;
 mod document;
 mod editor;
 mod keymap;
@@ -43,29 +44,34 @@ fn main() {
         }
     };
 
-    gpui_platform::application().run(move |cx: &mut App| {
-        let mut problems: Vec<String> = config_problem.into_iter().collect();
-        problems.extend(keymap::bind(&config, cx));
-        for problem in &problems {
-            eprintln!("{problem}");
-        }
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1100.), px(760.)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(280.), px(200.))),
-            app_id: Some(APP_NAME.into()),
-            ..Default::default()
-        };
-        cx.open_window(options, move |window, cx| {
-            window.set_window_title(APP_NAME);
-            window.on_next_frame(|_, _| timing::report("first frame", timing::start()));
-            cx.new(|cx| Workspace::new(vault, config, session, problems, window, cx))
-        })
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+    gpui_platform::application()
+        .with_assets(assets::Assets)
+        .run(move |cx: &mut App| {
+            let mut problems: Vec<String> = config_problem.into_iter().collect();
+            problems.extend(keymap::bind(&config, cx));
+            if let Err(error) = assets::load_fonts(cx) {
+                problems.push(format!("Písma nejde načíst: {error}"));
+            }
+            for problem in &problems {
+                eprintln!("{problem}");
+            }
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1100.), px(760.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(280.), px(200.))),
+                app_id: Some(APP_NAME.into()),
+                ..Default::default()
+            };
+            cx.open_window(options, move |window, cx| {
+                window.set_window_title(APP_NAME);
+                window.on_next_frame(|_, _| timing::report("first frame", timing::start()));
+                cx.new(|cx| Workspace::new(vault, config, session, problems, window, cx))
+            })
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
 }

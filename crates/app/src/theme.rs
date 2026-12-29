@@ -17,6 +17,21 @@ pub const FOAM: u32 = 0x9ccfd8;
 pub const IRIS: u32 = 0xc4a7e7;
 pub const HIGHLIGHT: u32 = 0x403d52;
 
+/// Colors offered for folders; the names are stored in the vault.
+pub const FOLDER_COLORS: [(&str, u32); 6] = [
+    ("love", LOVE),
+    ("gold", GOLD),
+    ("rose", ROSE),
+    ("pine", PINE),
+    ("foam", FOAM),
+    ("iris", IRIS),
+];
+
+pub fn folder_color(name: &str) -> Option<u32> {
+    let found = FOLDER_COLORS.iter().find(|(known, _)| *known == name);
+    found.map(|(_, value)| *value)
+}
+
 pub fn color(value: u32) -> Hsla {
     rgb(value).into()
 }

@@ -26,6 +26,8 @@ devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 
 Názvy ostatních akcí jsou v `crates/app/src/keymap.rs`.
 
+Barvu složky a ikonu složky nebo souboru nastavíš pravým tlačítkem ve stromu.
+
 ## Konfigurace
 
 `~/.config/notes/config.toml`, všechno je nepovinné:
@@ -33,6 +35,7 @@ Názvy ostatních akcí jsou v `crates/app/src/keymap.rs`.
 ```toml
 vault = "/home/ja/poznamky"
 font_family = "Inter"
+ui_font_family = "JetBrains Mono"
 code_font_family = "JetBrains Mono"
 font_size = 16.0
 autosave_ms = 1000

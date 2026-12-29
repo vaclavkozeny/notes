@@ -9,14 +9,16 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     App, ClickEvent, Context, Entity, EntityId, FocusHandle, Focusable, MouseButton, Render,
-    SharedString, Subscription, Window, div, prelude::*, px,
+    ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
 };
+use notes_core::appearance::Appearance;
 use notes_core::config::{APP_NAME, Config, Session};
 use notes_core::disk::{self, Fingerprint, SaveError};
 use notes_core::links::{self, RenamePlan};
 use notes_core::vault::{self, FileKind, Vault, file_kind};
 use notes_core::watch::{self, Change, Watcher};
 
+use crate::assets::icon;
 use crate::document::{self, Conflict, DiskChange, DiskState, Document};
 use crate::editor::{Editor, EditorEvent, Fonts};
 use crate::keymap::*;
@@ -29,6 +31,7 @@ use crate::ui;
 
 /// Below this width the sidebar covers the note instead of squeezing it.
 const NARROW: f32 = 640.;
+const TOP_BAR: f32 = 40.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sidebar {
@@ -59,6 +62,9 @@ pub struct Workspace {
     vault: Arc<Vault>,
     config: Config,
     fonts: Fonts,
+    /// For text fields and everything around the notes.
+    ui_fonts: Fonts,
+    tab_scroll: ScrollHandle,
     files: Vec<PathBuf>,
     documents: Vec<Document>,
     active: Option<usize>,
@@ -95,8 +101,9 @@ impl Workspace {
             code: config.code_font_family.clone().into(),
             size: config.font_size,
         };
-        let small = Fonts {
-            size: 14.,
+        let ui_fonts = Fonts {
+            text: config.ui_font_family.clone().into(),
+            size: 13.,
             ..fonts.clone()
         };
         let session = if session.vault.as_ref() == Some(&root) {
@@ -106,7 +113,7 @@ impl Workspace {
         };
         let expanded: HashSet<PathBuf> = session.expanded.iter().cloned().collect();
         let tree = cx.new(|cx| Tree::new(root.clone(), expanded, cx));
-        let search = cx.new(|cx| SearchPanel::new(root.clone(), small, cx));
+        let search = cx.new(|cx| SearchPanel::new(root.clone(), ui_fonts.clone(), cx));
         let subscriptions = vec![
             cx.subscribe_in(&tree, window, Self::on_tree_event),
             cx.subscribe_in(&search, window, Self::on_search_event),
@@ -130,6 +137,8 @@ impl Workspace {
             vault,
             config,
             fonts,
+            ui_fonts,
+            tab_scroll: ScrollHandle::new(),
             files: Vec::new(),
             documents: Vec::new(),
             active: None,
@@ -206,15 +215,41 @@ impl Workspace {
         let scan = cx.background_executor().spawn(async move {
             let nodes = vault.scan();
             let files = vault::files(&nodes);
-            (nodes, files)
+            (nodes, files, Appearance::load(&vault.work_root))
         });
         cx.spawn(async move |this, cx| {
-            let (nodes, files) = scan.await;
+            let (nodes, files, appearance) = scan.await;
             let _ = this.update(cx, |this, cx| {
                 this.files = files;
                 timing::report("tree loaded", timing::start());
                 this.tree.update(cx, |tree, cx| tree.set_nodes(nodes, cx));
+                this.on_appearance(appearance, cx);
             });
+        })
+        .detach();
+    }
+
+    fn on_appearance(&mut self, result: std::io::Result<Appearance>, cx: &mut Context<Self>) {
+        match result {
+            Ok(appearance) => self
+                .tree
+                .update(cx, |tree, cx| tree.set_appearance(appearance, cx)),
+            Err(error) => self.show(format!("Barvy a ikony nejde načíst: {error}"), cx),
+        }
+    }
+
+    fn update_appearance(
+        &mut self,
+        change: impl FnOnce(&mut Appearance) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.vault.work_root.clone();
+        let update = cx
+            .background_executor()
+            .spawn(async move { Appearance::update(&root, change) });
+        cx.spawn(async move |this, cx| {
+            let result = update.await;
+            let _ = this.update(cx, |this, cx| this.on_appearance(result, cx));
         })
         .detach();
     }
@@ -522,6 +557,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.active = Some(ix);
+        self.tab_scroll.scroll_to_item(ix);
         self.message = None;
         let document = &self.documents[ix];
         let path = document.path.clone();
@@ -686,10 +722,7 @@ impl Workspace {
                 .filter(|path| is_note(path) && !recent.contains(*path))
                 .cloned(),
         );
-        let fonts = Fonts {
-            size: 15.,
-            ..self.fonts.clone()
-        };
+        let fonts = self.ui_fonts.clone();
         let root = self.vault.work_root.clone();
         let palette = cx.new(|cx| Palette::new(&root, files, fonts, cx));
         let subscription =
@@ -734,6 +767,16 @@ impl Workspace {
                 self.modal_focus.focus(window, cx);
                 cx.notify();
             }
+            TreeEvent::SetColor(path, color) => {
+                let path = PathBuf::from(self.relative(&path));
+                let color = color.map(str::to_owned);
+                self.update_appearance(move |a| a.set(&path, |item| item.color = color), cx);
+            }
+            TreeEvent::SetIcon(path, icon) => {
+                let path = PathBuf::from(self.relative(&path));
+                let icon = icon.map(str::to_owned);
+                self.update_appearance(move |a| a.set(&path, |item| item.icon = icon), cx);
+            }
             TreeEvent::Move { from, to_dir } => {
                 if let Some(name) = from.file_name() {
                     let to = to_dir.join(name);
@@ -744,10 +787,7 @@ impl Workspace {
     }
 
     fn prompt(&mut self, prompt: Prompt, window: &mut Window, cx: &mut Context<Self>) {
-        let fonts = Fonts {
-            size: 15.,
-            ..self.fonts.clone()
-        };
+        let fonts = self.ui_fonts.clone();
         let input = cx.new(|cx| Editor::input("Název", fonts, cx));
         if let Prompt::Rename { path } = &prompt {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -885,6 +925,9 @@ impl Workspace {
                 match result {
                     Ok(problems) => {
                         this.moved(&from, &to);
+                        let old = PathBuf::from(this.relative(&from));
+                        let new = PathBuf::from(this.relative(&to));
+                        this.update_appearance(move |a| a.moved(&old, &new), cx);
                         if let Some(problem) = problems.first() {
                             this.show(format!("Některé odkazy nejde opravit: {problem}"), cx);
                         }
@@ -943,6 +986,8 @@ impl Workspace {
                         {
                             this.remove_tab(ix, window, cx);
                         }
+                        let removed = PathBuf::from(this.relative(&path));
+                        this.update_appearance(move |a| a.removed(&removed), cx);
                         this.show(format!("Přesunuto do koše: {}", this.relative(&path)), cx);
                     }
                     Err(error) => this.show(format!("Nejde přesunout do koše: {error}"), cx),
@@ -956,6 +1001,7 @@ impl Workspace {
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = None;
         self.message = None;
+        self.tree.update(cx, |tree, cx| tree.close_menu(cx));
         self.focus_editor(window, cx);
         cx.notify();
     }
@@ -967,8 +1013,12 @@ impl Workspace {
             .id("tabs")
             .flex_none()
             .flex()
-            .h(px(34.))
+            .items_center()
+            .gap_1()
+            .h(px(TOP_BAR))
+            .px_2()
             .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll)
             .bg(color(theme::SURFACE))
             .children(self.documents.iter().enumerate().map(|(ix, document)| {
                 let is_active = self.active == Some(ix);
@@ -977,28 +1027,55 @@ impl Workspace {
                 } else {
                     document.is_dirty(cx).then_some(theme::GOLD)
                 };
+                let group = SharedString::from(format!("tab-{ix}"));
                 div()
                     .id(("tab", ix))
+                    .group(group.clone())
                     .flex_none()
                     .max_w(px(220.))
-                    .h_full()
-                    .px_3()
+                    .h(px(28.))
+                    .pl_3()
+                    .pr_1()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
+                    .rounded_md()
                     .cursor_pointer()
-                    .text_color(color(if is_active { theme::TEXT } else { theme::MUTED }))
-                    .when(is_active, |div| div.bg(color(theme::BASE)))
+                    .text_color(color(if is_active {
+                        theme::TEXT
+                    } else {
+                        theme::SUBTLE
+                    }))
+                    .map(|div| {
+                        if is_active {
+                            div.bg(color(theme::HIGHLIGHT))
+                        } else {
+                            div.hover(|style| style.bg(color(theme::OVERLAY)))
+                        }
+                    })
                     .child(div().min_w_0().truncate().child(title(&document.path)))
                     .child(
                         div()
                             .id(("close", ix))
-                            .w(px(16.))
+                            .size(px(18.))
                             .flex_none()
-                            .text_center()
-                            .text_color(color(marker.unwrap_or(theme::MUTED)))
-                            .hover(|style| style.text_color(color(theme::LOVE)))
-                            .child(if marker.is_some() { "●" } else { "×" })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .hover(|style| style.bg(color(theme::MUTED)))
+                            .child(match marker {
+                                Some(marker) => div()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .bg(color(marker))
+                                    .into_any_element(),
+                                None => icon("x", 13., color(theme::SUBTLE))
+                                    .when(!is_active, |icon| {
+                                        icon.invisible().group_hover(group, |style| style.visible())
+                                    })
+                                    .into_any_element(),
+                            })
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(ix, window, cx)
@@ -1101,16 +1178,27 @@ impl Workspace {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tab = |label: &'static str, sidebar: Sidebar| {
+        let tab = |label: &'static str, name: &'static str, sidebar: Sidebar| {
             let active = self.sidebar == sidebar;
+            let text = color(if active { theme::TEXT } else { theme::MUTED });
             div()
                 .id(label)
-                .px_3()
-                .h_full()
+                .px_2()
+                .h(px(28.))
                 .flex()
                 .items_center()
+                .gap_2()
+                .rounded_md()
                 .cursor_pointer()
-                .text_color(color(if active { theme::TEXT } else { theme::MUTED }))
+                .text_color(text)
+                .map(|div| {
+                    if active {
+                        div.bg(color(theme::OVERLAY))
+                    } else {
+                        div.hover(|style| style.bg(color(theme::OVERLAY)))
+                    }
+                })
+                .child(icon(name, 15., text))
                 .child(label)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.show_sidebar(sidebar, window, cx)
@@ -1126,14 +1214,16 @@ impl Workspace {
             .bg(color(theme::SURFACE))
             .border_r_1()
             .border_color(color(theme::OVERLAY))
-            .text_sm()
             .child(
                 div()
                     .flex_none()
-                    .h(px(34.))
+                    .h(px(TOP_BAR))
+                    .px_2()
                     .flex()
-                    .child(tab("Soubory", Sidebar::Files))
-                    .child(tab("Hledat", Sidebar::Search)),
+                    .items_center()
+                    .gap_1()
+                    .child(tab("Soubory", "folder", Sidebar::Files))
+                    .child(tab("Hledat", "search", Sidebar::Search)),
             )
             .child(div().flex_1().min_h_0().child(match self.sidebar {
                 Sidebar::Files => self.tree.clone().into_any_element(),
@@ -1300,8 +1390,8 @@ impl Render for Workspace {
             .flex_col()
             .bg(color(theme::BASE))
             .text_color(color(theme::TEXT))
-            .text_size(px(15.))
-            .font_family(self.fonts.text.clone())
+            .text_size(px(13.))
+            .font_family(self.ui_fonts.text.clone())
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Cancel, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &Confirm, window, cx| this.confirm(window, cx)))

@@ -5,12 +5,14 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    App, ClickEvent, Context, EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent,
-    Pixels, Point, Render, ScrollStrategy, SharedString, UniformListScrollHandle, Window, anchored,
-    deferred, div, prelude::*, px, uniform_list,
+    App, ClickEvent, Context, EventEmitter, FocusHandle, Focusable, FontWeight, MouseButton,
+    MouseDownEvent, Pixels, Point, Render, ScrollStrategy, SharedString, UniformListScrollHandle,
+    Window, anchored, deferred, div, prelude::*, px, uniform_list,
 };
+use notes_core::appearance::Appearance;
 use notes_core::vault::{FileKind, Node, file_kind};
 
+use crate::assets::{self, icon};
 use crate::keymap::*;
 use crate::theme::{self, color};
 
@@ -21,8 +23,12 @@ pub enum TreeEvent {
     NewFolder(PathBuf),
     Rename(PathBuf),
     Trash(PathBuf),
+    SetColor(PathBuf, Option<&'static str>),
+    SetIcon(PathBuf, Option<&'static str>),
     Move { from: PathBuf, to_dir: PathBuf },
 }
+
+const INDENT: f32 = 16.;
 
 struct TreeRow {
     path: PathBuf,
@@ -53,6 +59,7 @@ pub struct Tree {
     root: PathBuf,
     nodes: Vec<Node>,
     rows: Vec<TreeRow>,
+    appearance: Appearance,
     pub expanded: HashSet<PathBuf>,
     selected: Option<PathBuf>,
     menu: Option<(Point<Pixels>, PathBuf)>,
@@ -68,6 +75,7 @@ impl Tree {
             root,
             nodes: Vec::new(),
             rows: Vec::new(),
+            appearance: Appearance::default(),
             expanded,
             selected: None,
             menu: None,
@@ -81,6 +89,11 @@ impl Tree {
         self.refresh(cx);
     }
 
+    pub fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
+        self.appearance = appearance;
+        cx.notify();
+    }
+
     /// Selects a file and unfolds the folders above it.
     pub fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) {
         for dir in path.ancestors().skip(1) {
@@ -90,8 +103,14 @@ impl Tree {
             self.expanded.insert(dir.to_path_buf());
         }
         self.selected = Some(path.to_path_buf());
+        self.menu = None;
         self.refresh(cx);
         self.scroll_to_selected();
+    }
+
+    pub fn close_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        cx.notify();
     }
 
     /// Folder for new items: the selected one or the one around the selected file.
@@ -209,15 +228,33 @@ impl Tree {
             .filter_map(|ix| Some((ix, self.rows.get(ix)?)))
             .map(|(ix, row)| {
                 let kind = file_kind(&row.path);
-                let icon = match (row.is_dir, self.expanded.contains(&row.path)) {
-                    (true, true) => "▾",
-                    (true, false) => "▸",
-                    _ => "",
+                let is_open = self.expanded.contains(&row.path);
+                let is_selected = self.selected.as_ref() == Some(&row.path);
+                let relative = row.path.strip_prefix(&self.root).unwrap_or(&row.path);
+                let item = self.appearance.get(relative);
+                let fill = item
+                    .and_then(|item| item.color.as_deref())
+                    .and_then(theme::folder_color)
+                    .filter(|_| row.is_dir);
+                let chosen = item
+                    .and_then(|item| item.icon.as_deref())
+                    .and_then(|name| assets::CHOICES.iter().find(|choice| **choice == name));
+                let icon_name = match (chosen, row.is_dir) {
+                    (Some(name), _) => name,
+                    (None, true) if is_open => "folder-open",
+                    (None, true) => "folder",
+                    (None, false) => default_icon(&row.path, kind),
                 };
-                let text = match kind {
-                    _ if row.is_dir => theme::SUBTLE,
-                    FileKind::Note => theme::TEXT,
+                let text = color(match kind {
+                    _ if fill.is_some() => theme::BASE,
+                    _ if row.is_dir || is_selected => theme::TEXT,
+                    FileKind::Note => theme::SUBTLE,
                     _ => theme::MUTED,
+                });
+                let chevron = if is_open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
                 };
                 let name = match kind {
                     FileKind::Note if !row.is_dir => {
@@ -236,22 +273,52 @@ impl Tree {
                     row.path.parent().unwrap_or(&self.root).to_path_buf()
                 };
                 let menu_path = row.path.clone();
-                let is_selected = self.selected.as_ref() == Some(&row.path);
                 div()
                     .id(ix)
                     .w_full()
-                    .h(px(26.))
-                    .pl(px(8. + 14. * row.depth as f32))
-                    .pr_2()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_color(color(text))
+                    .h(px(28.))
+                    .px_2()
+                    .relative()
+                    .text_color(text)
                     .cursor_pointer()
-                    .when(is_selected, |div| div.bg(color(theme::OVERLAY)))
-                    .hover(|style| style.bg(color(theme::OVERLAY)))
-                    .child(div().w(px(12.)).flex_none().child(icon))
-                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(
+                        div().size_full().py(px(1.)).child(
+                            div()
+                                .size_full()
+                                .pl(px(4. + INDENT * row.depth as f32))
+                                .pr_2()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .rounded_md()
+                                .map(|div| match fill {
+                                    Some(fill) => div
+                                        .bg(color(fill))
+                                        .font_weight(FontWeight::BOLD)
+                                        .hover(|style| style.opacity(0.85)),
+                                    None => div
+                                        .when(is_selected, |div| div.bg(color(theme::HIGHLIGHT)))
+                                        .hover(|style| style.bg(color(theme::OVERLAY))),
+                                })
+                                .child(
+                                    div().size(px(14.)).flex_none().when(row.is_dir, |div| {
+                                        div.child(icon(chevron, 14., text))
+                                    }),
+                                )
+                                .child(icon(icon_name, 16., text))
+                                .child(div().flex_1().min_w_0().truncate().child(name)),
+                        ),
+                    )
+                    // Lines under the arrows of the parent folders.
+                    .children((0..row.depth).filter(|_| fill.is_none()).map(|depth| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(8. + 4. + 7. + INDENT * depth as f32))
+                            .w(px(1.))
+                            .bg(color(theme::HIGHLIGHT))
+                    }))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.focus.clone().focus(window, cx);
                         this.activate(ix, cx)
@@ -264,7 +331,7 @@ impl Tree {
                         }),
                     )
                     .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-                    .drag_over::<Dragged>(|style, _, _, _| style.bg(color(theme::HIGHLIGHT)))
+                    .drag_over::<Dragged>(|style, _, _, _| style.bg(color(theme::MUTED)))
                     .on_drop(cx.listener(move |this, dragged: &Dragged, _, cx| {
                         this.dropped(dragged, target.clone(), cx);
                         cx.stop_propagation();
@@ -282,6 +349,79 @@ impl Tree {
         }
     }
 
+    /// Colors (folders only) and icons at the end of the context menu.
+    fn render_choices(
+        &self,
+        path: PathBuf,
+        is_dir: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let cell = |id: (&'static str, usize), event: TreeEvent| {
+            div()
+                .id(id)
+                .size(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|style| style.bg(color(theme::HIGHLIGHT)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.menu = None;
+                    cx.emit(event.clone());
+                    cx.notify();
+                }))
+        };
+        let clear = || icon("x", 14., color(theme::MUTED));
+        let section = |label: &'static str| {
+            div()
+                .mt_1()
+                .px_3()
+                .pt_2()
+                .border_t_1()
+                .border_color(color(theme::OVERLAY))
+                .text_color(color(theme::MUTED))
+                .child(label)
+        };
+        let colors = is_dir.then(|| {
+            div()
+                .px_2()
+                .flex()
+                .child(cell(("color", 0), TreeEvent::SetColor(path.clone(), None)).child(clear()))
+                .children(
+                    theme::FOLDER_COLORS
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, (name, value))| {
+                            cell(
+                                ("color", ix + 1),
+                                TreeEvent::SetColor(path.clone(), Some(name)),
+                            )
+                            .child(div().size(px(16.)).rounded_full().bg(color(*value)))
+                        }),
+                )
+        });
+        let icons = div()
+            .px_2()
+            .w(px(26. * 7. + 18.))
+            .flex()
+            .flex_wrap()
+            .child(cell(("icon", 0), TreeEvent::SetIcon(path.clone(), None)).child(clear()))
+            .children(assets::CHOICES.iter().enumerate().map(|(ix, name)| {
+                cell(
+                    ("icon", ix + 1),
+                    TreeEvent::SetIcon(path.clone(), Some(name)),
+                )
+                .child(icon(name, 16., color(theme::SUBTLE)))
+            }));
+        div()
+            .when_some(colors, |div, colors| {
+                div.child(section("Barva")).child(colors)
+            })
+            .child(section("Ikona"))
+            .child(icons)
+    }
+
     fn render_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let (position, path) = self.menu.clone()?;
         let is_dir = path == self.root || path.is_dir();
@@ -296,7 +436,7 @@ impl Tree {
         ];
         if path != self.root {
             items.push(("Přejmenovat", TreeEvent::Rename(path.clone())));
-            items.push(("Přesunout do koše", TreeEvent::Trash(path)));
+            items.push(("Přesunout do koše", TreeEvent::Trash(path.clone())));
         }
         let menu = div()
             .occlude()
@@ -323,10 +463,28 @@ impl Tree {
                         cx.emit(event.clone());
                         cx.notify();
                     }))
-            }));
+            }))
+            .when(path != self.root, |div| {
+                div.child(self.render_choices(path, is_dir, cx))
+            });
         Some(deferred(
             anchored().position(position).snap_to_window().child(menu),
         ))
+    }
+}
+
+fn default_icon(path: &Path, kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::Note => "file-text",
+        FileKind::Drawing => "pen-tool",
+        FileKind::Base => "table",
+        FileKind::Other => {
+            let extension = path.extension().unwrap_or_default().to_string_lossy();
+            match extension.to_lowercase().as_str() {
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" => "image",
+                _ => "file",
+            }
+        }
     }
 }
 

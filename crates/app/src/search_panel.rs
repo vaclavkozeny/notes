@@ -413,7 +413,7 @@ impl Render for SearchPanel {
                             .flex()
                             .flex_wrap()
                             .gap_1()
-                            .text_sm()
+                            .text_xs()
                             .child(self.toggle("Aa", "case", |o| &mut o.match_case, cx))
                             .child(self.toggle("slovo", "word", |o| &mut o.whole_word, cx))
                             .child(self.toggle("regex", "regex", |o| &mut o.regex, cx))
@@ -427,7 +427,7 @@ impl Render for SearchPanel {
                     .when(!is_empty, |div| {
                         div.child(
                             gpui::div()
-                                .text_sm()
+                                .text_xs()
                                 .text_color(color(if self.error.is_some() {
                                     theme::LOVE
                                 } else {

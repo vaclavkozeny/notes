@@ -15,7 +15,10 @@ pub const APP_NAME: &str = "notes";
 pub struct Config {
     /// Folder to open at start (the work root).
     pub vault: Option<PathBuf>,
+    /// Font of the notes.
     pub font_family: String,
+    /// Font of everything around them.
+    pub ui_font_family: String,
     pub code_font_family: String,
     pub font_size: f32,
     pub autosave_ms: u64,
@@ -27,8 +30,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             vault: None,
-            font_family: "DejaVu Sans".into(),
-            code_font_family: "DejaVu Sans Mono".into(),
+            font_family: "Inter".into(),
+            ui_font_family: "JetBrains Mono".into(),
+            code_font_family: "JetBrains Mono".into(),
             font_size: 16.,
             autosave_ms: 1000,
             keys: BTreeMap::new(),
