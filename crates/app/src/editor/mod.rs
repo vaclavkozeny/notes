@@ -3,6 +3,7 @@
 
 mod element;
 mod layout;
+mod math_input;
 mod popup;
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,7 @@ use markdown::blocks::{Blocks, Role};
 use markdown::list::{self, Enter};
 use markdown::preview::{self, Kind, Piece, Projection};
 use notes_core::buffer::{Buffer, EditKind, Selection};
+use notes_core::config::Math;
 use notes_core::search::Query;
 use unicode_segmentation::GraphemeCursor;
 
@@ -100,13 +102,18 @@ pub struct Editor {
     /// Live preview, otherwise highlighted source.
     live: bool,
     blocks: Blocks,
-    blocks_revision: Option<u64>,
+    /// Revision and the line with `$|$`.
+    blocks_revision: Option<(u64, Option<(usize, usize)>)>,
     code: CodeCache,
     folds: HashMap<FoldKey, bool>,
     /// Selection from before the mouse button was pressed.
     frozen: Option<Selection>,
     pressed_link: Option<LinkTarget>,
     popup: Option<Popup>,
+    input: math_input::Input,
+    assist: Math,
+    /// Something was removed while leaving a template.
+    cleaned: bool,
     /// The mouse is over something that can be clicked.
     hovering: bool,
     find: Option<Query>,
@@ -179,6 +186,9 @@ impl Editor {
             frozen: None,
             pressed_link: None,
             popup: None,
+            input: Default::default(),
+            assist: Math::default(),
+            cleaned: false,
             hovering: false,
             find: None,
             found: Vec::new(),
@@ -202,6 +212,10 @@ impl Editor {
 
     pub fn revision(&self) -> u64 {
         self.buffer.revision()
+    }
+
+    pub fn set_assist(&mut self, assist: Math) {
+        self.assist = assist;
     }
 
     pub fn set_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -317,6 +331,7 @@ impl Editor {
         self.marked = None;
         self.frozen = None;
         self.popup = None;
+        self.input.clear();
         self.matches.clear();
         cx.notify();
     }
@@ -358,7 +373,11 @@ impl Editor {
     fn replace(&mut self, range: Range<usize>, new: &str, kind: EditKind, cx: &mut Context<Self>) {
         self.input_time.get_or_insert_with(Instant::now);
         let revision = self.buffer.revision();
+        let edited = range.clone();
         let end = self.buffer.edit(range, new, kind, self.selection);
+        if !self.input.is_idle() {
+            self.input.edited(&edited, end - edited.start);
+        }
         self.selection = Selection::caret(end);
         self.marked = None;
         if self.buffer.revision() == revision {
@@ -384,8 +403,20 @@ impl Editor {
         self.popup = None;
         self.reveal = Some(Reveal::Nearest);
         self.buffer.break_undo();
+        if self.frozen.is_none() {
+            self.settle_input(cx);
+        }
         self.keep_cursor_in_place();
         cx.notify();
+    }
+
+    /// The cursor may have left a template.
+    fn settle_input(&mut self, cx: &mut Context<Self>) {
+        self.input.forget_wrapped();
+        self.leave_templates();
+        if std::mem::take(&mut self.cleaned) {
+            cx.emit(EditorEvent::Changed);
+        }
     }
 
     fn keep_cursor_in_place(&mut self) {
@@ -846,6 +877,7 @@ impl Editor {
             return cx.notify();
         }
         if self.frozen.take().is_some() {
+            self.settle_input(cx);
             self.keep_cursor_in_place();
             self.reveal = Some(Reveal::Nearest);
             cx.notify();
@@ -878,6 +910,9 @@ impl Editor {
     }
 
     fn new_line(&mut self, cx: &mut Context<Self>) {
+        if self.split_display(cx) {
+            return;
+        }
         let line = self.buffer.line_of(self.selection.range().start);
         let range = self.buffer.line_range(line);
         self.update_blocks();
@@ -960,6 +995,7 @@ impl Editor {
         if let Some(selection) = selection {
             self.selection = selection;
             self.marked = None;
+            self.input.clear();
             self.changed(cx);
         }
     }
@@ -1063,6 +1099,21 @@ impl EntityInputHandler for Editor {
             return;
         }
         let range = self.input_range(range);
+        if self.multiline {
+            if self.marked.take().is_some() {
+                // A dead key is replaced by the character it makes.
+                self.replace(range, "", EditKind::Typing, cx);
+            } else if range != self.selection.range() {
+                self.selection = Selection {
+                    anchor: range.start,
+                    head: range.end,
+                };
+            }
+            if !self.typed(text, cx) {
+                self.insert(text, EditKind::Typing, cx);
+            }
+            return self.update_popup();
+        }
         self.replace(range, text, EditKind::Typing, cx);
         self.update_popup();
     }
@@ -1112,7 +1163,35 @@ impl EntityInputHandler for Editor {
 }
 
 impl Editor {
-    fn render_popup(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    /// A formula in the menu, always in a box of the same size.
+    fn render_symbol(&self, latex: &str, window: &Window) -> impl IntoElement + use<> {
+        let scale = window.scale_factor();
+        let color = theme::color(theme::GOLD);
+        let formula = self.media.formula(latex, 17. * scale, false, color).ok();
+        let picture = formula.map(|formula| {
+            self.media.painted(&formula.image);
+            let width = formula.width as f32 / scale;
+            let height = (formula.ascent + formula.descent) as f32 / scale;
+            let fit = (80. / width).min(26. / height).min(1.);
+            gpui::img(formula.image)
+                .w(px(width * fit))
+                .h(px(height * fit))
+        });
+        div()
+            .flex_none()
+            .w(px(84.))
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .children(picture)
+    }
+
+    fn render_popup(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
         let popup = self.popup.as_ref()?;
         let place = self.cursor_bounds(popup.range.start)?;
         let position = self.bounds.origin + place.bottom_left() + point(px(0.), px(4.));
@@ -1129,6 +1208,11 @@ impl Editor {
                 .when(ix == popup.selected, |div| {
                     div.bg(theme::color(theme::HIGHLIGHT))
                 })
+                .children(
+                    item.formula
+                        .as_ref()
+                        .map(|latex| self.render_symbol(latex, window)),
+                )
                 .children(
                     item.icon
                         .map(|(name, color)| assets::icon(name, 15., theme::color(color))),
@@ -1222,7 +1306,7 @@ macro_rules! vertical {
 }
 
 impl Render for Editor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut context = KeyContext::default();
         context.add("Editor");
         if self.multiline {
@@ -1279,7 +1363,9 @@ impl Render for Editor {
             }))
             .on_action(cx.listener(|this, _: &Backspace, _, cx| {
                 let had_popup = this.popup.is_some();
-                this.delete_to(this.previous(this.selection.head), cx);
+                if !this.delete_pair(cx) {
+                    this.delete_to(this.previous(this.selection.head), cx);
+                }
                 if had_popup {
                     this.update_popup();
                 }
@@ -1330,11 +1416,15 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|this, _: &Indent, _, cx| {
-                if !this.confirm_popup(cx) {
+                if !this.confirm_popup(cx) && !this.next_stop(false, cx) {
                     this.indent(false, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &Outdent, _, cx| this.indent(true, cx)))
+            .on_action(cx.listener(|this, _: &Outdent, _, cx| {
+                if !this.next_stop(true, cx) {
+                    this.indent(true, cx)
+                }
+            }))
             .on_action(cx.listener(|this, _: &Undo, _, cx| {
                 let selection = this.buffer.undo();
                 this.history(selection, cx)
@@ -1376,6 +1466,6 @@ impl Render for Editor {
             .w_full()
             .when(self.multiline, |div| div.h_full())
             .child(EditorElement(cx.entity()))
-            .children(self.render_popup(cx))
+            .children(self.render_popup(window, cx))
     }
 }

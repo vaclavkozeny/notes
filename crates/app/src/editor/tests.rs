@@ -178,11 +178,11 @@ fn callout_names_are_offered(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("down enter");
     assert_eq!(text(cx), "> [!caution] ");
     cx.simulate_keystrokes("ctrl-z");
-    assert_eq!(text(cx), "> [!ca");
+    assert_eq!(text(cx), "> [!ca]");
     // Without a confirmation nothing changes.
     cx.simulate_input("u");
-    cx.simulate_keystrokes("escape enter");
-    assert_eq!(text(cx), "> [!cau\n> ");
+    cx.simulate_keystrokes("escape end enter");
+    assert_eq!(text(cx), "> [!cau]\n> ");
 }
 
 #[gpui::test]
@@ -238,4 +238,209 @@ fn random_editing_keeps_undo_and_cursor(cx: &mut TestAppContext) {
         });
         cx.run_until_parked();
     }
+}
+
+// Writing formulas. `|` in the expected text marks the cursor.
+
+fn state(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> String {
+    editor.read_with(cx, |editor, _| {
+        let mut text = editor.text().to_owned();
+        text.insert(editor.selection.head, '|');
+        text
+    })
+}
+
+/// Alternates typed text and keys in angle brackets: `$x_<tab>`.
+fn write(cx: &mut VisualTestContext, input: &str) {
+    let mut rest = input;
+    while !rest.is_empty() {
+        if let Some((key, after)) = rest.strip_prefix('<').and_then(|r| r.split_once('>')) {
+            cx.simulate_keystrokes(key);
+            rest = after;
+        } else {
+            let len = rest[1..].find('<').map_or(rest.len(), |ix| ix + 1);
+            cx.simulate_input(&rest[..len]);
+            rest = &rest[len..];
+        }
+    }
+}
+
+#[track_caller]
+fn check(cx: &mut TestAppContext, start: &str, input: &str, expected: &str) {
+    let cursor = start.find('|').unwrap_or(start.len());
+    let (editor, cx) = open(&start.replacen('|', "", 1), cx);
+    place(&editor, cursor, cx);
+    write(cx, input);
+    assert_eq!(state(&editor, cx), expected, "{start:?} + {input:?}");
+}
+
+#[gpui::test]
+fn brackets_come_in_pairs(cx: &mut TestAppContext) {
+    check(cx, "", "$", "$|$");
+    check(cx, "", "$x$", "$x$|");
+    check(cx, "", "$$", "$$|$$");
+    check(cx, "", "$$x$$", "$$x$$|");
+    check(cx, "", "$$<enter>x", "$$\nx|\n$$");
+    check(cx, "> ", "$$<enter>x", "> $$\n> x|\n> $$");
+    check(cx, "", "$<backspace>", "|");
+    check(cx, "", "$$<backspace>", "|");
+    check(cx, "", "(a [b]) ", "(a [b]) |");
+    check(cx, "|slovo", "(", "(|slovo");
+    check(cx, "stojí 5", "$ a", "stojí 5$ a|");
+    check(cx, "`|`", "($", "`($|`");
+    check(cx, "```\n|\n```", "{", "```\n{|\n```");
+    check(cx, "", "[[a]] ", "[[a]] |");
+    // Only brackets added by the editor are skipped.
+    check(cx, "(a|)", ")", "(a)|)");
+    check(cx, "ab|", "<shift-home>(", "(|ab)");
+    check(
+        cx,
+        "$x$|",
+        "<shift-left><shift-left><shift-left>$",
+        "$|$x$$",
+    );
+}
+
+#[gpui::test]
+fn templates_and_their_places(cx: &mut TestAppContext) {
+    check(cx, "", "$x_", "$x_{|}$");
+    check(cx, "", "$x_i<tab>+1", "$x_{i}+1|$");
+    check(cx, "", "$x_i}+1$", "$x_{i}+1$|");
+    check(cx, "", "$x_<backspace>", "$x|$");
+    check(cx, "", "$x_<tab>", "$x|$");
+    check(cx, "", "$x_<right><right>", "$x$|");
+    check(cx, "", "x_i^2", "x_i^2|");
+    check(cx, "", "$fra<tab>a<tab>b<tab>+", "$\\frac{a}{b}+|$");
+    check(
+        cx,
+        "",
+        "$frac<enter>a<tab>b<shift-tab>c",
+        "$\\frac{ac|}{b}$",
+    );
+    // Required places stay.
+    check(cx, "", "$frac<enter><tab><tab>", "$\\frac{}{}|$");
+    check(cx, "", "$sum<enter>i=1<tab>n<tab>x", "$\\sum_{i=1}^{n}x|$");
+    check(cx, "", "$sum<enter>i<tab><tab>x", "$\\sum_{i}x|$");
+    check(cx, "", "$sum<enter><tab><tab>x", "$\\sumx|$");
+    // Nested templates.
+    check(
+        cx,
+        "",
+        "$frac<enter>x_1<tab><tab>sqrt<enter>y<tab><tab>=",
+        "$\\frac{x_{1}}{\\sqrt{y}}=|$",
+    );
+    // The cursor in `{}` of an empty pair.
+    check(cx, "", "$sqrt<enter><backspace>", "$\\sqrt|$");
+    check(
+        cx,
+        "$$\n|\n$$",
+        "pma<enter>a",
+        "$$\n\\begin{pmatrix}\na|\n\\end{pmatrix}\n$$",
+    );
+    check(
+        cx,
+        "",
+        "$pma<enter>a<tab>",
+        "$\\begin{pmatrix}a\\end{pmatrix}|$",
+    );
+}
+
+#[gpui::test]
+fn selection_is_wrapped(cx: &mut TestAppContext) {
+    let start = "$ab|$";
+    check(cx, start, "<shift-left>_", "$a_{b|}$");
+    check(
+        cx,
+        start,
+        "<shift-left><shift-left>fra<enter>",
+        "$\\frac{ab}{|}$",
+    );
+    check(cx, start, "<shift-left><shift-left>{", "${|ab}$");
+}
+
+#[gpui::test]
+fn menu_of_commands(cx: &mut TestAppContext) {
+    check(cx, "", "$del<enter>", "$\\delta|$");
+    check(cx, "", "$del<down><enter>", "$\\Delta|$");
+    check(cx, "", "$\\del<tab>", "$\\delta|$");
+    check(cx, "", "$\\<enter>", "$\\frac{|}{}$");
+    // Without a confirmation the text stays.
+    check(cx, "", "$del<escape><right>", "$del$|");
+    check(cx, "", "$del $", "$del $|");
+    // Not in text, in code or in `\text{}`.
+    check(cx, "", "del<enter>", "del\n|");
+    check(cx, "`$|$`", "del<right>", "`$del$|`");
+    check(cx, "$\\text{|}$", "del<right>", "$\\text{del}|$");
+    check(
+        cx,
+        "$$\n\\begin{|}\n$$",
+        "pma<enter>",
+        "$$\n\\begin{pmatrix}\n|\n\\end{pmatrix}\n$$",
+    );
+    check(cx, "$|x$", "alp<enter>", "$\\alpha |x$");
+}
+
+#[gpui::test]
+fn completion_is_one_step_of_undo(cx: &mut TestAppContext) {
+    let (editor, cx) = open("", cx);
+    write(cx, "$del<enter>");
+    assert_eq!(state(&editor, cx), "$\\delta|$");
+    write(cx, "<ctrl-z>");
+    assert_eq!(state(&editor, cx), "$del|$");
+    write(cx, "<ctrl-shift-z>");
+    assert_eq!(state(&editor, cx), "$\\delta|$");
+    write(cx, "+sum<enter><ctrl-z>");
+    assert_eq!(state(&editor, cx), "$\\delta+sum|$");
+    write(cx, "<ctrl-shift-z>");
+    assert_eq!(state(&editor, cx), "$\\delta+\\sum_{|}^{}$");
+    while editor
+        .update(cx, |editor, _| editor.buffer.undo())
+        .is_some()
+    {}
+    assert_eq!(editor.read_with(cx, |e, _| e.text().to_owned()), "");
+}
+
+#[gpui::test]
+fn dead_keys(cx: &mut TestAppContext) {
+    let (editor, cx) = open("$x$", cx);
+    place(&editor, 2, cx);
+    // `^` composed first and then confirmed, as on the Czech keyboard.
+    editor.update_in(cx, |editor, window, cx| {
+        editor.replace_and_mark_text_in_range(None, "^", None, window, cx);
+        editor.replace_text_in_range(None, "^", window, cx);
+    });
+    assert_eq!(state(&editor, cx), "$x^{|}$");
+    editor.update_in(cx, |editor, window, cx| {
+        editor.replace_and_mark_text_in_range(None, "ˇ", None, window, cx);
+        editor.replace_text_in_range(None, "ď", window, cx);
+    });
+    assert_eq!(state(&editor, cx), "$x^{ď|}$");
+}
+
+#[gpui::test]
+fn draft_of_a_formula_does_not_recolor_the_note(cx: &mut TestAppContext) {
+    let (editor, cx) = open("|\ntext", cx);
+    write(cx, "<ctrl-a><backspace><enter>text<up>$");
+    assert_eq!(state(&editor, cx), "$|$\ntext");
+    let roles =
+        |cx: &mut VisualTestContext| editor.read_with(cx, |editor, _| editor.blocks.lines[1].role);
+    assert_eq!(roles(cx), Role::Text);
+    // Two dollars left alone really start a block.
+    write(cx, "<right>");
+    editor.update(cx, |editor, _| editor.update_blocks());
+    assert_eq!(roles(cx), Role::Math);
+}
+
+#[gpui::test]
+fn help_can_be_turned_off(cx: &mut TestAppContext) {
+    let (editor, cx) = open("$$", cx);
+    editor.update(cx, |editor, _| {
+        editor.set_assist(Math {
+            menu: false,
+            auto_brackets: false,
+            snippets: Default::default(),
+        });
+    });
+    write(cx, "<end><left>x_i<right><enter>");
+    assert_eq!(state(&editor, cx), "$x_i$\n|");
 }

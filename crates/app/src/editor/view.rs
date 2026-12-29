@@ -110,12 +110,17 @@ impl Editor {
     }
 
     pub(super) fn update_blocks(&mut self) {
-        if self.blocks_revision == Some(self.buffer.revision()) {
+        let draft = self.drafted_formula();
+        let version = Some((self.buffer.revision(), draft));
+        if self.blocks_revision == version {
             return;
         }
-        self.blocks_revision = Some(self.buffer.revision());
+        self.blocks_revision = version;
         if self.multiline {
-            let lines = (0..self.buffer.line_count()).map(|line| self.buffer.line(line));
+            let lines = (0..self.buffer.line_count()).map(|line| match draft {
+                Some((drafted, column)) if drafted == line => &self.buffer.line(line)[..column],
+                _ => self.buffer.line(line),
+            });
             self.blocks = Blocks::parse(lines);
             self.code.text_changed();
         }

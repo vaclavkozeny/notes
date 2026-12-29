@@ -7,6 +7,7 @@ mod editor;
 mod embeds;
 mod keymap;
 mod math;
+mod math_commands;
 mod media;
 mod palette;
 mod search_panel;

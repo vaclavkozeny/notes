@@ -70,6 +70,8 @@ pub struct Media {
     links: RefCell<LinkIndex>,
     /// Link target and folder of notes and of all files.
     targets: RefCell<[Rc<Targets>; 2]>,
+    /// How often commands in formulas were confirmed.
+    math_usage: RefCell<HashMap<String, u32>>,
     /// Changes when something already laid out may look different.
     generation: Cell<u64>,
 }
@@ -82,6 +84,18 @@ impl Media {
     pub fn set_links(&self, links: LinkIndex) {
         self.links.replace(links);
         self.generation.set(self.generation.get() + 1);
+    }
+
+    pub fn math_usage(&self) -> std::cell::Ref<'_, HashMap<String, u32>> {
+        self.math_usage.borrow()
+    }
+
+    pub fn set_math_usage(&self, usage: HashMap<String, u32>) {
+        self.math_usage.replace(usage);
+    }
+
+    pub fn count_math(&self, name: &str) {
+        *self.math_usage.borrow_mut().entry(name.into()).or_default() += 1;
     }
 
     /// Targets offered in `[[`: (target, folder).

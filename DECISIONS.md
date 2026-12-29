@@ -98,3 +98,22 @@
 - Větev bez upstreamu se commituje jen lokálně, aplikace upstream sama nenastavuje.
 - Opakování po chybě: 30 s, pak dvojnásobek až do 15 minut. Přihlašovací údaje v adresách se do logu nepíšou.
 - `git` bere aplikace z `PATH`, aby platilo uživatelovo nastavení, credential helpery a ssh.
+
+## Fáze 3
+
+- `crates/markdown`: `blocks` určí po každé změně bloky celé poznámky, `preview` promítne jeden řádek na kousky textu.
+  Buffer zůstává surový markdown. Prvek se odkryje, když se ho kurzor dotkne z kterékoli strany, proto nikdy není ve skrytém.
+- Výjimka: kurzor hned za značkou seznamu nebo checkboxu je už v textu a značku neodkrývá.
+- Dokud je stisknuté tlačítko myši, náhled se nepřekresluje, aby text neujel pod ukazatelem. Řádek s kurzorem drží
+  na místě, i když se bloky nad ním rozbalí nebo sbalí.
+- Klik na zobrazený odkaz ho otevře (jako v Obsidianu), v odkrytém zdroji Ctrl+klik. Neexistující poznámku nabídne vytvořit.
+- Vzorce se kreslí na UI vlákně s cache (řádově 1 ms), jinak by při psaní blikaly. Obrázky a barvy kódu na pozadí.
+- Obrázky se zmenší na použitou šířku. Bitmapy nad 96 MB, které nejsou vidět, se uvolní.
+- SVG nečte žádné další soubory. Obrázky se hledají jen mezi soubory ve work rootu.
+- Zvýraznění kódu: `syntect` s definicemi z `two-face` (čistý Rust, bez C knihovny).
+- Názvy symbolů a maker RaTeX nezveřejňuje, jsou proto vypsané ze zdrojáků v `assets/math-names.txt`. Funkce, prostředí
+  a počty parametrů jdou z jeho registru. Test vykreslí každou nabízenou položku; po povýšení RaTeXu seznam obnov.
+- Prázdné `_{}` a `^{}` zmizí, i když kurzor ze šablony odejde šipkou nebo myší.
+- Závorky a `$` se párují v celé poznámce kromě kódu. `$` za číslicí nebo písmenem se nepáruje kvůli cenám.
+- Četnost příkazů je v `~/.cache/notes/session.toml`, nic osobního se do vaultu nepíše.
+- Nabídka nad odkazy `[[` a hledání v poznámce ignorují diakritiku stejně jako fulltext.

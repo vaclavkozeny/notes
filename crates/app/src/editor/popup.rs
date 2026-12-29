@@ -16,8 +16,15 @@ pub struct Item {
     pub icon: Option<(&'static str, u32)>,
     pub label: SharedString,
     pub detail: SharedString,
-    /// Replaces `Popup::range`.
-    insert: String,
+    /// Drawn instead of an icon.
+    pub formula: Option<String>,
+    pub action: Action,
+}
+
+/// What happens to `Popup::range`.
+pub enum Action {
+    Insert(String),
+    Template { name: String, template: String },
 }
 
 pub struct Popup {
@@ -29,7 +36,7 @@ pub struct Popup {
 }
 
 impl Popup {
-    fn new(items: Vec<Item>, range: Range<usize>) -> Option<Self> {
+    pub(super) fn new(items: Vec<Item>, range: Range<usize>) -> Option<Self> {
         (!items.is_empty()).then(|| Self {
             items,
             selected: 0,
@@ -47,6 +54,10 @@ impl Editor {
             return;
         }
         self.update_blocks();
+        self.popup = self.math_popup();
+        if self.popup.is_some() {
+            return;
+        }
         let head = self.selection.head;
         let line = self.buffer.line_of(head);
         let start = self.buffer.line_range(line).start;
@@ -86,7 +97,8 @@ impl Editor {
                     } else {
                         kind.names()[0].into()
                     },
-                    insert: format!("{name}] "),
+                    formula: None,
+                    action: Action::Insert(format!("{name}] ")),
                 }
             })
             .collect();
@@ -113,7 +125,8 @@ impl Editor {
                     icon: None,
                     label: target.clone().into(),
                     detail: folder.clone().into(),
-                    insert: format!("{target}]]"),
+                    formula: None,
+                    action: Action::Insert(format!("{target}]]")),
                 }
             })
             .collect();
@@ -136,15 +149,17 @@ impl Editor {
         let Some(popup) = self.popup.take() else {
             return false;
         };
-        let item = &popup.items[popup.selected];
         let mut range = popup.range.clone();
+        let insert = match &popup.items[popup.selected].action {
+            Action::Insert(insert) => insert,
+            Action::Template { name, template } => {
+                self.confirm_command(range, name, template, cx);
+                return true;
+            }
+        };
         // Brackets that are already there are not repeated.
         let after = &self.text()[range.end..];
-        let closing = if item.insert.ends_with("]]") {
-            "]]"
-        } else {
-            "]"
-        };
+        let closing = if insert.ends_with("]]") { "]]" } else { "]" };
         if after.starts_with(closing) {
             range.end += closing.len();
             if closing == "]" && self.text()[range.end..].starts_with(' ') {
@@ -152,7 +167,7 @@ impl Editor {
             }
         }
         self.buffer.break_undo();
-        self.replace(range, &item.insert, EditKind::Other, cx);
+        self.replace(range, insert, EditKind::Other, cx);
         true
     }
 

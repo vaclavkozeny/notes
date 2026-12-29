@@ -535,7 +535,7 @@ pub fn math_len(rest: &str) -> Option<usize> {
 }
 
 /// Skips `\$` inside a formula.
-fn closing_dollar(text: &str, run: usize) -> Option<usize> {
+pub(crate) fn closing_dollar(text: &str, run: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
@@ -579,7 +579,7 @@ pub fn is_image(target: &str) -> bool {
 }
 
 /// Offset of the next run of exactly `len` characters `marker`.
-fn closing_run(text: &str, marker: u8, len: usize) -> Option<usize> {
+pub(crate) fn closing_run(text: &str, marker: u8, len: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut at = 0;
     while at < bytes.len() {

@@ -25,6 +25,7 @@ pub struct Config {
     /// Folder for inserted images; `./name` is next to the note.
     pub attachments: String,
     pub sync: Sync,
+    pub math: Math,
     /// Terminal program with arguments, otherwise a usual one is searched for.
     pub terminal: Option<String>,
     /// Action name -> keystroke, e.g. `quick_open = "ctrl-o"`.
@@ -42,8 +43,31 @@ impl Default for Config {
             autosave_ms: 1000,
             attachments: "_graphics/Attachment".into(),
             sync: Sync::default(),
+            math: Math::default(),
             terminal: None,
             keys: BTreeMap::new(),
+        }
+    }
+}
+
+/// Help while writing formulas.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Math {
+    /// Menu with commands.
+    pub menu: bool,
+    /// Pairs of brackets and braces after `_` and `^`.
+    pub auto_brackets: bool,
+    /// Own shortcuts, `•` marks places for the cursor.
+    pub snippets: BTreeMap<String, String>,
+}
+
+impl Default for Math {
+    fn default() -> Self {
+        Self {
+            menu: true,
+            auto_brackets: true,
+            snippets: BTreeMap::new(),
         }
     }
 }
@@ -101,6 +125,8 @@ pub struct Session {
     pub tabs: Vec<PathBuf>,
     pub active: Option<PathBuf>,
     pub expanded: Vec<PathBuf>,
+    /// How often commands in formulas were used.
+    pub math_usage: BTreeMap<String, u32>,
 }
 
 impl Session {

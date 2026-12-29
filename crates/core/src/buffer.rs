@@ -206,6 +206,13 @@ impl Buffer {
         (range, inserted)
     }
 
+    /// Where the cursor belongs after the last edit, for redo.
+    pub fn set_cursor_after_edit(&mut self, selection: Selection) {
+        if let Some(step) = self.undo.last_mut() {
+            step.after = selection;
+        }
+    }
+
     /// The next edit starts a new undo step (after moving the cursor etc.).
     pub fn break_undo(&mut self) {
         self.last_edit = None;

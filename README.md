@@ -21,6 +21,10 @@ devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 | Ctrl+W | zavřít záložku | `close_tab` |
 | Ctrl+Tab, Ctrl+Shift+Tab | další, předchozí záložka | `next_tab`, `previous_tab` |
 | Ctrl+S | uložit hned (jinak se ukládá samo) | `save` |
+| Ctrl+E | živý náhled / čistý zdroj | `toggle_preview` |
+| Ctrl+F, F3, Shift+F3 | hledání v poznámce, další, předchozí | `find`, `find_next`, `find_previous` |
+| Ctrl+B, Ctrl+I, Ctrl+K | tučné, kurzíva, odkaz | `bold`, `italic`, `insert_link` |
+| Tab, Shift+Tab | potvrdit nabídku, další a předchozí místo v šabloně | `indent`, `outdent` |
 | Ctrl+Shift+S | synchronizovat hned | `sync_now` |
 | F2, Delete ve stromu | přejmenovat, přesunout do koše | `rename`, `trash` |
 | Ctrl+Q | konec | `quit` |
@@ -47,6 +51,15 @@ font_size = 16.0
 autosave_ms = 1000
 
 terminal = "foot"                    # jinak $TERMINAL a obvyklé programy
+
+attachments = "_graphics/Attachment"  # "./obrazky" = podsložka vedle poznámky
+
+[math]
+menu = true                          # nabídka příkazů ve vzorcích
+auto_brackets = true                 # párové závorky a _{} ^{}
+
+[math.snippets]                      # vlastní zkratky, • je místo pro kurzor
+dd = "\\frac{\\mathrm{d}•}{\\mathrm{d}x}"
 
 [sync]
 enabled = true

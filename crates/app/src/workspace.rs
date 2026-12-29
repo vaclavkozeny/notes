@@ -25,6 +25,7 @@ use crate::document::{self, Conflict, DiskChange, DiskState, Document};
 use crate::editor::{Editor, Fonts};
 use crate::embeds::{self, FindBar, PendingImages};
 use crate::keymap::*;
+use crate::math_commands;
 use crate::media::Media;
 use crate::palette::{Palette, PaletteEvent};
 use crate::search_panel::{SearchEvent, SearchPanel};
@@ -192,6 +193,12 @@ impl Workspace {
             }
         });
         this._subscriptions.push(subscription);
+        this.media
+            .set_math_usage(session.math_usage.clone().into_iter().collect());
+        // The first formula should not wait for the list of commands.
+        cx.background_executor()
+            .spawn(async { math_commands::COMMANDS.len() })
+            .detach();
         this.start_sync(cx);
         this.watch(cx);
         this.rescan(cx);
@@ -641,8 +648,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> usize {
         let fingerprint = Fingerprint::of(text.as_bytes());
+        let math = self.config.math.clone();
         let (fonts, media, live) = (self.fonts.clone(), self.media.clone(), self.live);
-        let editor = cx.new(|cx| Editor::note(text, path.clone(), live, fonts, media, cx));
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::note(text, path.clone(), live, fonts, media, cx);
+            editor.set_assist(math);
+            editor
+        });
         let subscription = cx.subscribe_in(&editor, window, Self::on_editor_event);
         self.documents.push(Document {
             path: path.clone(),
@@ -786,6 +798,7 @@ impl Workspace {
             tabs: self.documents.iter().map(|d| d.path.clone()).collect(),
             active: self.active.map(|ix| self.documents[ix].path.clone()),
             expanded,
+            math_usage: self.media.math_usage().clone().into_iter().collect(),
         };
         if let Err(error) = session.save() {
             eprintln!("session was not saved: {error}");

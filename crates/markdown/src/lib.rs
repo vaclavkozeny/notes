@@ -3,4 +3,5 @@
 
 pub mod blocks;
 pub mod list;
+pub mod math;
 pub mod preview;
