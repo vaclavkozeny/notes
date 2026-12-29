@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Notes
+GenericName=Poznámky
+Comment=Markdownové poznámky, kalendář a kresby
+Exec=notes
+Icon=notes
+StartupWMClass=notes
+Terminal=false
+Categories=Office;TextEditor;

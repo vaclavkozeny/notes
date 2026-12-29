@@ -34,7 +34,7 @@ pub struct PendingImages {
 }
 
 pub struct FindBar {
-    input: Entity<Editor>,
+    pub(crate) input: Entity<Editor>,
     _subscription: Subscription,
 }
 

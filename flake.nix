@@ -29,11 +29,22 @@
             doCheck = false;
             nativeBuildInputs = deps.nativeBuildInputs ++ [ pkgs.makeWrapper ];
             inherit (deps) buildInputs;
-            postInstall = ''
-              wrapProgram $out/bin/${pname} \
-                --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath deps.runtimeLibs}
+            postInstall = lib.optionalString (pname == "notes") ''
+              install -Dm644 ${./nix/notes.desktop} $out/share/applications/notes.desktop
+              install -Dm644 ${./nix/notes.svg} $out/share/icons/hicolor/scalable/apps/notes.svg
             '';
-            meta.mainProgram = pname;
+            # Not LD_LIBRARY_PATH: git and the terminal started from the
+            # application would inherit it. The user's own git goes first.
+            postFixup = ''
+              patchelf --add-rpath ${lib.makeLibraryPath deps.runtimeLibs} $out/bin/${pname}
+              wrapProgram $out/bin/${pname} \
+                --suffix PATH : ${lib.makeBinPath (with pkgs; [ git openssh xdg-utils ])}
+            '';
+            meta = {
+              description = "Native markdown notes";
+              mainProgram = pname;
+              platforms = [ system ];
+            };
           };
         in
         {

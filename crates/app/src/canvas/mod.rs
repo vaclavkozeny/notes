@@ -153,6 +153,11 @@ fn measure(fonts: &Fonts, cx: &App) -> impl Fn(&str, f64) -> f64 + use<> {
 }
 
 impl Canvas {
+    pub fn set_fonts(&mut self, fonts: Fonts, cx: &mut Context<Self>) {
+        self.fonts = fonts;
+        cx.notify();
+    }
+
     pub fn new(scene: Scene, fonts: Fonts, cx: &mut Context<Self>) -> Self {
         Self {
             scene,

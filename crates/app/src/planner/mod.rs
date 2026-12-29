@@ -180,6 +180,11 @@ fn clock(time: Time) -> String {
 }
 
 impl Planner {
+    pub fn set_fonts(&mut self, fonts: Fonts, cx: &mut Context<Self>) {
+        self.fonts = fonts;
+        cx.notify();
+    }
+
     pub fn new(fonts: Fonts, cx: &mut Context<Self>) -> Self {
         // The line of the current time and the change of the day.
         cx.spawn(async move |this, cx| {

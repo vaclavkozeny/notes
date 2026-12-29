@@ -76,6 +76,7 @@ icons![
     "arrow-up-to-line",
     "arrow-down-to-line",
     "grid-3x3",
+    "settings",
 ];
 
 /// Icons offered for files and folders.

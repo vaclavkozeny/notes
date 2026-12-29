@@ -123,6 +123,89 @@ impl Config {
     }
 }
 
+/// One value in the configuration, `None` goes back to the default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Change {
+    /// Empty for the top level.
+    pub table: &'static str,
+    pub key: String,
+    pub value: Option<Setting>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Setting {
+    Text(String),
+    Whole(u64),
+    Number(f64),
+    Flag(bool),
+}
+
+impl Config {
+    /// Writes only these values, the rest of the file stays as it is.
+    /// A file that cannot be read is not touched.
+    pub fn change(changes: &[Change]) -> Result<Self, String> {
+        let dir = dir("XDG_CONFIG_HOME", ".config").ok_or("chybí domovská složka")?;
+        let path = dir.join("config.toml");
+        let fail = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
+        let old = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(fail(&error)),
+        };
+        let (config, new) = apply(&old, changes).map_err(|error| fail(&error))?;
+        if new != old {
+            fs::create_dir_all(&dir)
+                .and_then(|()| crate::disk::write_atomic(&path, new.as_bytes()))
+                .map_err(|error| fail(&error))?;
+        }
+        Ok(config)
+    }
+}
+
+fn apply(text: &str, changes: &[Change]) -> Result<(Config, String), String> {
+    let mut document: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|error: toml_edit::TomlError| error.to_string())?;
+    for change in changes {
+        let mut table: &mut dyn toml_edit::TableLike = document.as_table_mut();
+        if !change.table.is_empty() {
+            if change.value.is_none() && !table.contains_key(change.table) {
+                continue;
+            }
+            table = table
+                .entry(change.table)
+                .or_insert_with(toml_edit::table)
+                .as_table_like_mut()
+                .ok_or_else(|| format!("{} není tabulka", change.table))?;
+        }
+        let Some(value) = &change.value else {
+            table.remove(&change.key);
+            continue;
+        };
+        let mut value: toml_edit::Value = match value {
+            Setting::Text(text) => text.into(),
+            Setting::Whole(number) => i64::try_from(*number).unwrap_or(i64::MAX).into(),
+            Setting::Number(number) => (*number).into(),
+            Setting::Flag(flag) => (*flag).into(),
+        };
+        match table.get_mut(&change.key) {
+            Some(item) => {
+                // Spaces and a comment on the same line.
+                if let Some(old) = item.as_value() {
+                    *value.decor_mut() = old.decor().clone();
+                }
+                *item = value.into();
+            }
+            None => {
+                table.insert(&change.key, value.into());
+            }
+        }
+    }
+    let text = document.to_string();
+    let config = toml::from_str(&text).map_err(|error| error.to_string())?;
+    Ok((config, text))
+}
+
 /// Open tabs and similar; safe to delete.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -207,5 +290,37 @@ mod tests {
         assert_eq!(config.autosave_ms, 1000);
         assert_eq!(config.keys["save"], "ctrl-s");
         assert!(toml::from_str::<Config>("fontsize = 18").is_err());
+    }
+
+    #[test]
+    fn changes_keep_the_rest_of_the_file() {
+        let change = |table, key: &str, value| Change {
+            table,
+            key: key.into(),
+            value,
+        };
+        let text = "# moje\nfont_size = 18 # větší\n\n[keys]\n# hledání\nsave = \"ctrl-s\"\n";
+        let changes = [
+            change("", "font_size", Some(Setting::Number(15.5))),
+            change("", "tasks", Some(Setting::Text("úkoly \"nové\"".into()))),
+            change("keys", "bold", Some(Setting::Text("ctrl-g".into()))),
+            change("sync", "enabled", Some(Setting::Flag(false))),
+            change("sync", "delay_s", Some(Setting::Whole(5))),
+            change("math", "menu", None),
+        ];
+        let (config, new) = apply(text, &changes).unwrap();
+        assert_eq!(
+            new,
+            "# moje\nfont_size = 15.5 # větší\ntasks = 'úkoly \"nové\"'\n\n\
+             [keys]\n# hledání\nsave = \"ctrl-s\"\nbold = \"ctrl-g\"\n\n\
+             [sync]\nenabled = false\ndelay_s = 5\n"
+        );
+        assert_eq!((config.font_size, config.sync.delay_s), (15.5, 5));
+        let (config, new) = apply(&new, &[change("keys", "save", None)]).unwrap();
+        assert!(!new.contains("save") && config.keys.len() == 1);
+        assert_eq!(apply(text, &[]).unwrap().1, text);
+        assert!(apply("font_size = ", &changes).is_err());
+        assert!(apply("neznámé = 1", &changes).is_err());
+        assert!(apply("sync = 1", &changes).is_err());
     }
 }

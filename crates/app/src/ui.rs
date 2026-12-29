@@ -2,6 +2,7 @@
 
 use gpui::{Div, FontWeight, SharedString, Stateful, div, prelude::*, px};
 
+use crate::assets::icon;
 use crate::theme::{self, color};
 
 pub fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -58,6 +59,30 @@ pub fn field() -> Div {
         .border_1()
         .border_color(color(theme::HIGHLIGHT))
         .bg(color(theme::BASE))
+}
+
+pub fn checkbox(id: &'static str, label: &'static str, is_checked: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .cursor_pointer()
+        .child(
+            div()
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .border_1()
+                .border_color(color(theme::MUTED))
+                .when(is_checked, |div| {
+                    div.bg(color(theme::IRIS))
+                        .child(icon("check", 12., color(theme::BASE)))
+                }),
+        )
+        .child(label)
 }
 
 /// Czech plural: 1 soubor, 2 soubory, 5 souborů.

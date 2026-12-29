@@ -78,6 +78,11 @@ impl Drop for SearchPanel {
 }
 
 impl SearchPanel {
+    pub fn set_fonts(&mut self, fonts: Fonts, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |input, cx| input.set_fonts(fonts, cx));
+    }
+
     pub fn new(root: PathBuf, fonts: Fonts, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| Editor::input("Hledat v poznámkách…", fonts, cx));
         let subscription = cx.subscribe(&input, |_, _, _, cx| cx.emit(SearchEvent::Search));

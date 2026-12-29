@@ -6,14 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use export::{Error, Note, Options, Paper};
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Entity, Focusable, SharedString, Stateful, Window, div,
-    prelude::*, px,
+    AnyElement, ClickEvent, Context, Div, Entity, Focusable, SharedString, Window, div, prelude::*,
+    px,
 };
 use notes_core::config::ExportChoice;
 use notes_core::disk;
 use notes_core::links::LinkIndex;
 
-use crate::assets::{self, icon};
+use crate::assets;
 use crate::editor::Editor;
 use crate::keymap::{NextField, PreviousField};
 use crate::theme::{self, color};
@@ -61,30 +61,6 @@ fn shorten(path: &Path) -> String {
 fn number(text: &str, min: f64, max: f64) -> Option<f64> {
     let value: f64 = text.trim().replace(',', ".").parse().ok()?;
     (min..=max).contains(&value).then_some(value)
-}
-
-fn checkbox(id: &'static str, label: &'static str, is_checked: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap_2()
-        .cursor_pointer()
-        .child(
-            div()
-                .size(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_sm()
-                .border_1()
-                .border_color(color(theme::MUTED))
-                .when(is_checked, |div| {
-                    div.bg(color(theme::IRIS))
-                        .child(icon("check", 12., color(theme::BASE)))
-                }),
-        )
-        .child(label)
 }
 
 impl ExportForm {
@@ -337,7 +313,7 @@ impl Workspace {
                     .child(label("Písmo (body)", input(2)).w(px(100.))),
             )
             .child(
-                checkbox("page-numbers", "Číslovat stránky", form.page_numbers).on_click(
+                ui::checkbox("page-numbers", "Číslovat stránky", form.page_numbers).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(form) = this.form() {
                             form.page_numbers = !form.page_numbers;
@@ -347,7 +323,7 @@ impl Workspace {
                 ),
             )
             .child(
-                checkbox("title", "Název poznámky jako nadpis", form.has_title).on_click(
+                ui::checkbox("title", "Název poznámky jako nadpis", form.has_title).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(form) = this.form() {
                             form.has_title = !form.has_title;

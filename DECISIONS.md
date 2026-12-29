@@ -168,3 +168,11 @@
 - Text se bere z editoru včetně změn, které ještě nejsou uložené.
 - Existující PDF se přepíše až po druhém potvrzení. Poslední volby jsou v `session.toml` v cache.
 - Kresba se samostatně neexportuje, jen vložená v poznámce.
+
+## Fáze 7
+
+- Nastavení píše do `config.toml` jen změněné klíče, komentáře a pořadí zůstanou (`toml_edit`). Soubor s chybou se nepřepíše.
+- Zkratka se nahrává stiskem. Odmítne se Alt a Ctrl s číslicí, znak bez Ctrl nebo Alt tam, kde se píše, a zkratka,
+  kterou už ve stejném místě má jiná akce. V konfiguraci má akce vždy jen jednu vlastní zkratku.
+- Vypnutí synchronizace neudělá poslední commit; změny počkají v pracovním stromu.
+- Knihovny pro dlopen jsou v balíčku v RPATH, ne v `LD_LIBRARY_PATH`, aby je nedědil git a terminál.

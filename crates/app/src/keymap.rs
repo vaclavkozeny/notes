@@ -1,6 +1,11 @@
 //! Default shortcuts and their overrides from the configuration.
 
-use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, actions};
+use std::collections::BTreeMap;
+
+use gpui::{
+    Action, App, InvalidKeystrokeError, KeyBinding, KeyBindingContextPredicate, Keystroke,
+    OperatingSystem, actions,
+};
 use notes_core::config::Config;
 
 actions!(
@@ -85,6 +90,7 @@ actions!(
         NextField,
         PreviousField,
         ExportPdf,
+        ShowSettings,
         NewDrawing,
         Duplicate,
         ToFront,
@@ -251,6 +257,7 @@ fn entries() -> Vec<Entry> {
         e("undo_task", &["ctrl-z"], PLANNER, UndoTask),
         e("next_field", &["tab"], "TaskForm", NextField),
         e("previous_field", &["shift-tab"], "TaskForm", PreviousField),
+        e("show_settings", &["ctrl-,"], "", ShowSettings),
         e("export_pdf", &["ctrl-shift-e"], "", ExportPdf),
         e("new_drawing", &["ctrl-shift-n"], "", NewDrawing),
         e("drawing_undo", &["ctrl-z"], CANVAS, Undo),
@@ -324,6 +331,281 @@ pub fn bind(config: &Config, cx: &mut App) -> Vec<String> {
                 .map(|keys| load(keys).expect("built-in shortcuts are valid")),
         );
     }
+    cx.clear_key_bindings();
     cx.bind_keys(bindings);
     problems
+}
+
+/// One row in the settings.
+pub struct Shortcut {
+    pub name: &'static str,
+    pub label: &'static str,
+    /// Where it works, empty everywhere.
+    pub place: &'static str,
+    pub keys: Vec<String>,
+    pub is_changed: bool,
+    context: &'static str,
+}
+
+pub fn shortcuts(changed: &BTreeMap<String, String>) -> Vec<Shortcut> {
+    entries()
+        .into_iter()
+        .map(|(name, defaults, context, _)| Shortcut {
+            name,
+            label: label(name),
+            place: match context {
+                EDITOR | NOTE => "text",
+                MENU => "seznam",
+                PLANNER => "kalendář",
+                CANVAS => "kresba",
+                "Tree" => "soubory",
+                "TaskForm" => "formulář",
+                "FindBar" => "hledání",
+                _ => "",
+            },
+            keys: match changed.get(name) {
+                Some(keys) => vec![keys.clone()],
+                None => defaults.iter().map(|keys| (*keys).into()).collect(),
+            },
+            is_changed: changed.contains_key(name),
+            context,
+        })
+        .collect()
+}
+
+fn parse(keys: &str) -> Result<Keystroke, InvalidKeystrokeError> {
+    Keystroke::parse_with_os(keys, OperatingSystem::Linux)
+}
+
+/// The way it is written in the configuration.
+pub fn written(keystroke: &Keystroke) -> String {
+    let modifiers = &keystroke.modifiers;
+    let mut text = String::new();
+    for (is_held, name) in [
+        (modifiers.control, "ctrl-"),
+        (modifiers.alt, "alt-"),
+        (modifiers.platform, "super-"),
+        (modifiers.shift, "shift-"),
+    ] {
+        if is_held {
+            text.push_str(name);
+        }
+    }
+    text + &keystroke.key
+}
+
+/// The way people write it.
+pub fn shown(keys: &str) -> String {
+    let Ok(keystroke) = parse(keys) else {
+        return keys.into();
+    };
+    let modifiers = &keystroke.modifiers;
+    let mut text = String::new();
+    for (is_held, name) in [
+        (modifiers.control, "Ctrl+"),
+        (modifiers.alt, "Alt+"),
+        (modifiers.platform, "Super+"),
+        (modifiers.shift, "Shift+"),
+    ] {
+        if is_held {
+            text.push_str(name);
+        }
+    }
+    text + &match keystroke.key.as_str() {
+        "left" => "←".into(),
+        "right" => "→".into(),
+        "up" => "↑".into(),
+        "down" => "↓".into(),
+        "escape" => "Esc".into(),
+        "pageup" => "PgUp".into(),
+        "pagedown" => "PgDn".into(),
+        key => {
+            let mut letters = key.chars();
+            letters
+                .next()
+                .into_iter()
+                .flat_map(char::to_uppercase)
+                .chain(letters)
+                .collect::<String>()
+        }
+    }
+}
+
+/// Why this cannot be the shortcut of `name`.
+pub fn problem(name: &str, keystroke: &Keystroke, shortcuts: &[Shortcut]) -> Option<String> {
+    let modifiers = &keystroke.modifiers;
+    let has_modifier = modifiers.control || modifiers.alt || modifiers.platform;
+    let is_character = keystroke.key.chars().count() == 1 || keystroke.key == "space";
+    let is_digit = keystroke.key.starts_with(|c: char| c.is_ascii_digit());
+    if is_digit && (modifiers.control || modifiers.alt) {
+        return Some("Alt a Ctrl s číslicí patří správci oken.".into());
+    }
+    let own = shortcuts.iter().find(|shortcut| shortcut.name == name)?;
+    let is_typing = !matches!(own.context, CANVAS | PLANNER | "Tree");
+    if is_character && !has_modifier && is_typing {
+        return Some("Tahle klávesa píše text, přidej Ctrl nebo Alt.".into());
+    }
+    let keys = Some(keystroke_parts(keystroke));
+    let is_same = |other: &str| parse(other).ok().as_ref().map(keystroke_parts) == keys;
+    shortcuts
+        .iter()
+        .filter(|other| other.name != name && overlap(own.context, other.context))
+        .find(|other| other.keys.iter().any(|keys| is_same(keys)))
+        .map(|other| format!("{} už má „{}“.", shown(&written(keystroke)), other.label))
+}
+
+fn keystroke_parts(keystroke: &Keystroke) -> (gpui::Modifiers, String) {
+    (keystroke.modifiers, keystroke.key.clone())
+}
+
+/// Both can be active at once.
+fn overlap(a: &str, b: &str) -> bool {
+    let is_text = |context: &str| matches!(context, EDITOR | NOTE);
+    a == b || a.is_empty() || b.is_empty() || (is_text(a) && is_text(b))
+}
+
+fn label(name: &str) -> &'static str {
+    match name {
+        "left" => "Doleva",
+        "right" => "Doprava",
+        "up" => "Nahoru",
+        "down" => "Dolů",
+        "word_left" => "O slovo doleva",
+        "word_right" => "O slovo doprava",
+        "line_start" => "Začátek řádku",
+        "line_end" => "Konec řádku",
+        "page_up" => "O stránku nahoru",
+        "page_down" => "O stránku dolů",
+        "document_start" => "Začátek poznámky",
+        "document_end" => "Konec poznámky",
+        "select_left" => "Vybrat doleva",
+        "select_right" => "Vybrat doprava",
+        "select_up" => "Vybrat nahoru",
+        "select_down" => "Vybrat dolů",
+        "select_word_left" => "Vybrat slovo doleva",
+        "select_word_right" => "Vybrat slovo doprava",
+        "select_line_start" => "Vybrat k začátku řádku",
+        "select_line_end" => "Vybrat ke konci řádku",
+        "select_page_up" => "Vybrat stránku nahoru",
+        "select_page_down" => "Vybrat stránku dolů",
+        "select_document_start" => "Vybrat k začátku poznámky",
+        "select_document_end" => "Vybrat ke konci poznámky",
+        "select_all" => "Vybrat vše",
+        "backspace" => "Smazat znak vlevo",
+        "delete" => "Smazat znak vpravo",
+        "delete_word_left" => "Smazat slovo vlevo",
+        "delete_word_right" => "Smazat slovo vpravo",
+        "new_line" => "Nový řádek",
+        "indent" => "Odsadit",
+        "outdent" => "Zmenšit odsazení",
+        "undo" => "Zpět",
+        "redo" => "Znovu",
+        "cut" => "Vyjmout",
+        "copy" => "Kopírovat",
+        "paste" => "Vložit",
+        "bold" => "Tučné",
+        "italic" => "Kurzíva",
+        "insert_link" => "Vložit odkaz",
+        "toggle_preview" => "Zdrojový text a náhled",
+        "find" => "Najít v poznámce",
+        "find_next" => "Další výskyt",
+        "find_previous" => "Předchozí výskyt",
+        "find_back" => "Předchozí výskyt z pole hledání",
+        "quick_open" => "Otevřít poznámku",
+        "search_notes" => "Hledat ve všech poznámkách",
+        "show_files" => "Přejít na soubory",
+        "toggle_sidebar" => "Postranní panel",
+        "new_note" => "Nová poznámka",
+        "save" => "Uložit",
+        "sync_now" => "Synchronizovat",
+        "close_tab" => "Zavřít záložku",
+        "next_tab" => "Další záložka",
+        "previous_tab" => "Předchozí záložka",
+        "quit" => "Konec",
+        "menu_up" => "Předchozí položka",
+        "menu_down" => "Další položka",
+        "tree_collapse" => "Sbalit složku",
+        "tree_expand" => "Rozbalit složku",
+        "confirm" => "Potvrdit",
+        "cancel" => "Zrušit",
+        "rename" => "Přejmenovat",
+        "trash" => "Přesunout do koše",
+        "show_calendar" => "Kalendář",
+        "show_kanban" => "Kanban",
+        "previous_period" => "Předchozí období",
+        "next_period" => "Další období",
+        "today" => "Dnes",
+        "undo_task" => "Vrátit změnu úkolu",
+        "next_field" => "Další pole",
+        "previous_field" => "Předchozí pole",
+        "show_settings" => "Nastavení",
+        "export_pdf" => "Export do PDF",
+        "new_drawing" => "Nová kresba",
+        "drawing_undo" => "Zpět",
+        "drawing_redo" => "Znovu",
+        "drawing_copy" => "Kopírovat",
+        "drawing_cut" => "Vyjmout",
+        "drawing_paste" => "Vložit",
+        "drawing_delete" => "Smazat",
+        "drawing_select_all" => "Vybrat vše",
+        "duplicate" => "Duplikovat",
+        "nudge_left" => "Posunout doleva",
+        "nudge_right" => "Posunout doprava",
+        "nudge_up" => "Posunout nahoru",
+        "nudge_down" => "Posunout dolů",
+        "to_front" => "Úplně dopředu",
+        "to_back" => "Úplně dozadu",
+        "forward" => "O vrstvu dopředu",
+        "backward" => "O vrstvu dozadu",
+        "tool_select" => "Výběr",
+        "tool_rectangle" => "Obdélník",
+        "tool_diamond" => "Kosočtverec",
+        "tool_ellipse" => "Elipsa",
+        "tool_arrow" => "Šipka",
+        "tool_line" => "Čára",
+        "tool_text" => "Text",
+        "toggle_grid" => "Mřížka",
+        "zoom_in" => "Přiblížit",
+        "zoom_out" => "Oddálit",
+        "zoom_fit" => "Zobrazit vše",
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_action_has_a_label_and_its_own_keys() {
+        let shortcuts = shortcuts(&BTreeMap::new());
+        for shortcut in &shortcuts {
+            assert!(!shortcut.label.is_empty(), "{}", shortcut.name);
+            for keys in &shortcut.keys {
+                let keystroke = parse(keys).unwrap();
+                assert_eq!(&written(&keystroke), keys);
+                let is_typed = keys.chars().count() == 1;
+                let problem = problem(shortcut.name, &keystroke, &shortcuts);
+                assert_eq!(problem, None, "{} {is_typed}", shortcut.name);
+            }
+        }
+    }
+
+    #[test]
+    fn unusable_shortcuts() {
+        let shortcuts = shortcuts(&BTreeMap::from([("bold".into(), "ctrl-g".into())]));
+        let problem =
+            |name, keys: &str| problem(name, &parse(keys).unwrap(), &shortcuts).unwrap_or_default();
+        assert!(problem("italic", "alt-1").contains("správci oken"));
+        assert!(problem("italic", "x").contains("píše text"));
+        assert!(problem("italic", "shift-x").contains("píše text"));
+        assert!(problem("italic", "ctrl-g").contains("Tučné"));
+        assert!(problem("save", "ctrl-g").contains("Tučné"));
+        assert_eq!(problem("tool_text", "ctrl-g"), "");
+        assert_eq!(problem("italic", "ctrl-b"), "");
+        assert_eq!(problem("italic", "f5"), "");
+        assert_eq!(shown("ctrl-shift-e"), "Ctrl+Shift+E");
+        assert_eq!(shown("ctrl-,"), "Ctrl+,");
+        assert_eq!(shown("alt-left"), "Alt+←");
+    }
 }

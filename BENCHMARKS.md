@@ -78,3 +78,17 @@ Stejný postup. Strom už nečeká na úkoly, přibude 18–69 ms po prvním sn�
 | Psaní uprostřed 5 000 řádků (67 vstupů) | < 16 ms | medián 3,1 ms, p95 3,9 ms, nejhůř 4,6 ms |
 | CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
 | RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 99 / 69, 101 / 71, 117 / 87 MB |
+
+## Fáze 6 (2026-12-29, 2733a85)
+
+Stejný postup. Typst a jeho data přidaly asi 6 MB RAM. Export běží na pozadí.
+
+| Metrika | Cíl | Naměřeno |
+|---|---|---|
+| První snímek, teplá cache (5 běhů) | < 500 ms | 150–181 ms |
+| Načtený strom, teplá cache (5 běhů) | < 500 ms | 189–232 ms |
+| Psaní uprostřed 5 000 řádků (67 vstupů) | < 16 ms | medián 3,1 ms, p95 4,4 ms, nejhůř 6,0 ms |
+| CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
+| RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 105 / 75, 106 / 77, 123 / 94 MB |
+| Export `fixtures/export` (5 stránek), od potvrzení po soubor | – | 0,6 s |
+| RAM (RSS) po exportu | – | 150 MB |

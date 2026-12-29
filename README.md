@@ -1,13 +1,35 @@
 # notes
 
-Nativní editor markdownových poznámek (Rust + GPUI, Wayland). Zadání je v `SPEC.md`, rozhodnutí v
-`DECISIONS.md`, měření v `BENCHMARKS.md`.
+Nativní editor markdownových poznámek pro Linux a Wayland (Rust + GPUI). Pracuje přímo se složkou
+z Obsidianu: živý náhled, vzorce, kalendář a kanban nad úkoly TaskNotes, kresby Excalidraw,
+synchronizace přes git a export do PDF.
+
+Zadání je v `SPEC.md`, rozhodnutí v `DECISIONS.md`, měření v `BENCHMARKS.md`.
+
+## Spuštění
 
 ```sh
-nix run . -- ~/cesta/ke/složce     # release
+nix run . -- ~/cesta/ke/složce     # bez cesty se otevře poslední složka, poprvé se zeptá
+```
+
+Jako vstup systémového flake; balíček přidá i položku do menu:
+
+```nix
+inputs.notes.url = "git+file:///cesta/k/tomuto/repozitáři";
+environment.systemPackages = [ inputs.notes.packages.x86_64-linux.default ];
+```
+
+Je-li otevřená složka v git repozitáři, aplikace její změny **sama commituje a odesílá** (viz Git).
+
+## Vývoj
+
+```sh
 devenv shell -- cargo run -- fixtures/vault
 devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 ```
+
+`crates/app` je rozhraní, `core` soubory, odkazy a úkoly, `markdown` náhled, `drawing` kresby,
+`sync` git a `export` PDF. Testuj jen na `fixtures/vault`, ne na skutečných poznámkách.
 
 ## Zkratky
 
@@ -34,9 +56,10 @@ devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 | Ctrl+šipka nahoru/dolů, s Shiftem | vrstva výš/níž, úplně nahoru/dolů | `forward`, `backward`, `to_front`, `to_back` |
 | Ctrl+Shift+S | synchronizovat hned | `sync_now` |
 | F2, Delete ve stromu | přejmenovat, přesunout do koše | `rename`, `trash` |
+| Ctrl+, | nastavení | `show_settings` |
 | Ctrl+Q | konec | `quit` |
 
-Názvy ostatních akcí jsou v `crates/app/src/keymap.rs`.
+Všechny akce jsou v nastavení na kartě Zkratky, tam jde každou změnit.
 
 Barvu složky a ikonu složky nebo souboru nastavíš pravým tlačítkem ve stromu.
 
@@ -60,7 +83,8 @@ Nikdy nedělá force push ani neřeší konflikty; při kolizi se zastaví a ře
 
 ## Konfigurace
 
-`~/.config/notes/config.toml`, všechno je nepovinné:
+Nejčastější volby jsou v nastavení (Ctrl+, nebo ozubené kolo vpravo dole) a platí hned. Ukládají se do
+`~/.config/notes/config.toml`, kde se změní jen dotčené řádky. Všechno je nepovinné:
 
 ```toml
 vault = "/home/ja/poznamky"

@@ -217,6 +217,14 @@ impl Editor {
         }
     }
 
+    pub fn set_fonts(&mut self, fonts: Fonts, cx: &mut Context<Self>) {
+        self.fonts = fonts;
+        // Nothing laid out so far has the right size.
+        self.cache.clear();
+        self.cache_width = None;
+        cx.notify();
+    }
+
     pub fn text(&self) -> &str {
         self.buffer.text()
     }

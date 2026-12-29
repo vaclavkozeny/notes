@@ -37,6 +37,7 @@ use crate::media::Media;
 use crate::palette::{Palette, PaletteEvent};
 use crate::planner::{Job, Mode, Planner};
 use crate::search_panel::{SearchEvent, SearchPanel};
+use crate::settings::SettingsForm;
 use crate::sync_view;
 use crate::theme::{self, color};
 use crate::timing;
@@ -81,6 +82,7 @@ pub(crate) enum Modal {
     },
     /// The same for a new drawing.
     ConfirmDrawingFolder(PathBuf),
+    Settings(SettingsForm),
     Export(ExportForm),
     /// Set the flag to stop it.
     Exporting(Arc<AtomicBool>),
@@ -93,7 +95,7 @@ pub(crate) enum Modal {
 pub struct Workspace {
     pub(crate) vault: Arc<Vault>,
     pub(crate) config: Config,
-    fonts: Fonts,
+    pub(crate) fonts: Fonts,
     /// For text fields and everything around the notes.
     pub(crate) ui_fonts: Fonts,
     tab_scroll: ScrollHandle,
@@ -103,7 +105,7 @@ pub struct Workspace {
     /// Most recently used first.
     recent: Vec<PathBuf>,
     tree: Entity<Tree>,
-    search: Entity<SearchPanel>,
+    pub(crate) search: Entity<SearchPanel>,
     sidebar: Sidebar,
     pub(crate) sidebar_visible: bool,
     pub(crate) narrow: bool,
@@ -113,8 +115,8 @@ pub struct Workspace {
     focus: FocusHandle,
     /// Focused while a dialog without an input is open.
     pub(crate) modal_focus: FocusHandle,
-    sync: Option<Engine>,
-    sync_status: Option<Status>,
+    pub(crate) sync: Option<Engine>,
+    pub(crate) sync_status: Option<Status>,
     pub(crate) work_tree: WorkTreeLock,
     closing: bool,
     _watcher: Option<Watcher>,
@@ -145,16 +147,7 @@ impl Workspace {
     ) -> Self {
         let vault = Arc::new(vault);
         let root = vault.work_root.clone();
-        let fonts = Fonts {
-            text: config.font_family.clone().into(),
-            code: config.code_font_family.clone().into(),
-            size: config.font_size,
-        };
-        let ui_fonts = Fonts {
-            text: config.ui_font_family.clone().into(),
-            size: 13.,
-            ..fonts.clone()
-        };
+        let (fonts, ui_fonts) = fonts(&config);
         let session = if session.vault.as_ref() == Some(&root) {
             session
         } else {
@@ -264,7 +257,7 @@ impl Workspace {
 
     // Synchronization.
 
-    fn start_sync(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_sync(&mut self, cx: &mut Context<Self>) {
         let config = &self.config.sync;
         if !config.enabled {
             return;
@@ -1178,6 +1171,7 @@ impl Workspace {
                 self.focus_editor(window, cx);
                 self.create_drawing(dir, window, cx);
             }
+            Some(Modal::Settings(form)) => self.save_settings(form, window, cx),
             Some(Modal::Export(form)) => self.confirm_export(form, window, cx),
             Some(Modal::Exported(result)) => {
                 self.focus_editor(window, cx);
@@ -1639,6 +1633,18 @@ impl Workspace {
                         })),
                 )
             }))
+            .child(
+                div()
+                    .id("settings")
+                    .p(px(3.))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(color(theme::OVERLAY)))
+                    .child(icon("settings", 14., color(theme::MUTED)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.show_settings(window, cx)
+                    })),
+            )
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1757,25 +1763,29 @@ impl Workspace {
             }
             Modal::ConfirmFolder(pending) => ui::dialog("Vytvořit složku pro obrázky?")
                 .child(format!(
-                    "Složka {} zatím neexistuje. Jinou můžeš nastavit v config.toml jako attachments.",
+                    "Složka {} zatím neexistuje. Jinou můžeš nastavit v nastavení.",
                     self.relative(&pending.dir)
                 ))
                 .child(buttons("Vytvořit a vložit", cx))
                 .into_any_element(),
             Modal::ConfirmTaskFolder { dir, .. } => ui::dialog("Vytvořit složku pro úkoly?")
                 .child(format!(
-                    "Složka {} zatím neexistuje. Jinou můžeš nastavit v config.toml jako tasks.",
+                    "Složka {} zatím neexistuje. Jinou můžeš nastavit v nastavení.",
                     self.relative(dir)
                 ))
                 .child(buttons("Vytvořit", cx))
                 .into_any_element(),
             Modal::ConfirmDrawingFolder(dir) => ui::dialog("Vytvořit složku pro kresby?")
                 .child(format!(
-                    "Složka {} zatím neexistuje. Jinou můžeš nastavit v config.toml jako drawings.",
+                    "Složka {} zatím neexistuje. Jinou můžeš nastavit v nastavení.",
                     self.relative(dir)
                 ))
                 .child(buttons("Vytvořit", cx))
                 .into_any_element(),
+            Modal::Settings(form) => {
+                let buttons = buttons("Uložit", cx);
+                self.render_settings(form, buttons, cx)
+            }
             Modal::Export(form) => {
                 let buttons = buttons("Exportovat", cx);
                 self.render_export(form, buttons, cx)
@@ -1849,6 +1859,21 @@ impl Workspace {
             relative
         }
     }
+}
+
+/// Fonts of notes and of the interface.
+pub(crate) fn fonts(config: &Config) -> (Fonts, Fonts) {
+    let notes = Fonts {
+        text: config.font_family.clone().into(),
+        code: config.code_font_family.clone().into(),
+        size: config.font_size,
+    };
+    let interface = Fonts {
+        text: config.ui_font_family.clone().into(),
+        size: 13.,
+        ..notes.clone()
+    };
+    (notes, interface)
 }
 
 /// The editor now contains exactly what is on disk.
@@ -1957,6 +1982,11 @@ impl Render for Workspace {
                     let dir = this.tree.read(cx).target_dir();
                     this.prompt(Prompt::NewNote { dir }, window, cx)
                 }))
+                .on_action(
+                    cx.listener(|this, _: &ShowSettings, window, cx| {
+                        this.show_settings(window, cx)
+                    }),
+                )
                 .on_action(
                     cx.listener(|this, _: &ExportPdf, window, cx| this.show_export(window, cx)),
                 )
