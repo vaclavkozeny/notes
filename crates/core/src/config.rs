@@ -22,6 +22,8 @@ pub struct Config {
     pub code_font_family: String,
     pub font_size: f32,
     pub autosave_ms: u64,
+    /// Folder for inserted images; `./name` is next to the note.
+    pub attachments: String,
     pub sync: Sync,
     /// Terminal program with arguments, otherwise a usual one is searched for.
     pub terminal: Option<String>,
@@ -38,6 +40,7 @@ impl Default for Config {
             code_font_family: "JetBrains Mono".into(),
             font_size: 16.,
             autosave_ms: 1000,
+            attachments: "_graphics/Attachment".into(),
             sync: Sync::default(),
             terminal: None,
             keys: BTreeMap::new(),

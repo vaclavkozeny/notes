@@ -1,6 +1,7 @@
 //! Application logic without any UI dependency.
 
 pub mod appearance;
+pub mod attachments;
 pub mod buffer;
 pub mod config;
 pub mod disk;

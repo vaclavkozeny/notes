@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -14,15 +15,17 @@ use gpui::{
 use notes_core::appearance::Appearance;
 use notes_core::config::{APP_NAME, Config, Session};
 use notes_core::disk::{self, Fingerprint, SaveError};
-use notes_core::links::{self, RenamePlan};
+use notes_core::links::{self, LinkIndex, RenamePlan};
 use notes_core::vault::{self, FileKind, Vault, file_kind};
 use notes_core::watch::{self, Change, Watcher};
 use notes_sync::{Blocked, Engine, Options, State, Status, WorkTreeLock};
 
 use crate::assets::icon;
 use crate::document::{self, Conflict, DiskChange, DiskState, Document};
-use crate::editor::{Editor, EditorEvent, Fonts};
+use crate::editor::{Editor, Fonts};
+use crate::embeds::{self, FindBar, PendingImages};
 use crate::keymap::*;
+use crate::media::Media;
 use crate::palette::{Palette, PaletteEvent};
 use crate::search_panel::{SearchEvent, SearchPanel};
 use crate::sync_view;
@@ -42,13 +45,13 @@ enum Sidebar {
     Search,
 }
 
-enum Prompt {
+pub(crate) enum Prompt {
     NewNote { dir: PathBuf },
     NewFolder { dir: PathBuf },
     Rename { path: PathBuf },
 }
 
-enum Modal {
+pub(crate) enum Modal {
     Palette(Entity<Palette>, #[allow(dead_code)] Subscription),
     Prompt {
         prompt: Prompt,
@@ -59,21 +62,23 @@ enum Modal {
     ConfirmRename(RenamePlan),
     /// Closing would lose changes that collide with the file on disk.
     ConfirmDiscard(Option<EntityId>),
+    /// Images go to a folder that does not exist yet.
+    ConfirmFolder(PendingImages),
     SyncLog,
     /// The last commit and push are running.
     Closing,
 }
 
 pub struct Workspace {
-    vault: Arc<Vault>,
-    config: Config,
+    pub(crate) vault: Arc<Vault>,
+    pub(crate) config: Config,
     fonts: Fonts,
     /// For text fields and everything around the notes.
-    ui_fonts: Fonts,
+    pub(crate) ui_fonts: Fonts,
     tab_scroll: ScrollHandle,
-    files: Vec<PathBuf>,
-    documents: Vec<Document>,
-    active: Option<usize>,
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) documents: Vec<Document>,
+    pub(crate) active: Option<usize>,
     /// Most recently used first.
     recent: Vec<PathBuf>,
     tree: Entity<Tree>,
@@ -81,18 +86,24 @@ pub struct Workspace {
     sidebar: Sidebar,
     sidebar_visible: bool,
     narrow: bool,
-    modal: Option<Modal>,
+    pub(crate) modal: Option<Modal>,
     message: Option<SharedString>,
     /// Focused when there is no open note.
     focus: FocusHandle,
     /// Focused while a dialog without an input is open.
-    modal_focus: FocusHandle,
+    pub(crate) modal_focus: FocusHandle,
     sync: Option<Engine>,
     sync_status: Option<Status>,
-    work_tree: WorkTreeLock,
+    pub(crate) work_tree: WorkTreeLock,
     closing: bool,
     _watcher: Option<Watcher>,
     _subscriptions: Vec<Subscription>,
+    pub(crate) media: Rc<Media>,
+    /// Markers hidden away from the cursor.
+    live: bool,
+    pub(crate) find: Option<FindBar>,
+    /// Heading to show once this note is open.
+    pub(crate) pending_heading: Option<(PathBuf, String)>,
 }
 
 impl Workspace {
@@ -167,6 +178,10 @@ impl Workspace {
             work_tree: WorkTreeLock::default(),
             closing: false,
             _watcher: None,
+            media: Rc::default(),
+            live: true,
+            find: None,
+            pending_heading: None,
             _subscriptions: subscriptions,
         };
         this.focus.focus(window, cx);
@@ -184,7 +199,7 @@ impl Workspace {
         this
     }
 
-    fn show(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+    pub(crate) fn show(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.message = Some(message.into());
         cx.notify();
     }
@@ -235,7 +250,7 @@ impl Workspace {
         .detach();
     }
 
-    fn files_changed(&self) {
+    pub(crate) fn files_changed(&self) {
         if let Some(sync) = &self.sync {
             sync.changed();
         }
@@ -281,7 +296,11 @@ impl Workspace {
                     this.files_changed();
                     this.rescan(cx);
                     match change {
-                        Change::Paths(paths) => this.check_documents(Some(paths), cx),
+                        Change::Paths(paths) => {
+                            this.media.forget(paths.iter().map(PathBuf::as_path));
+                            this.redraw_active(cx);
+                            this.check_documents(Some(paths), cx);
+                        }
                         Change::Unknown => this.check_documents(None, cx),
                     }
                 });
@@ -293,17 +312,32 @@ impl Workspace {
         .detach();
     }
 
+    fn redraw_active(&self, cx: &mut Context<Self>) {
+        if let Some(ix) = self.active {
+            self.documents[ix].editor.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     fn rescan(&mut self, cx: &mut Context<Self>) {
         let vault = self.vault.clone();
         let scan = cx.background_executor().spawn(async move {
             let nodes = vault.scan();
             let files = vault::files(&nodes);
-            (nodes, files, Appearance::load(&vault.work_root))
+            let index = LinkIndex::new(&vault, files.iter().map(PathBuf::as_path));
+            let targets = embeds::link_targets(&index, &files, &vault.work_root);
+            let appearance = Appearance::load(&vault.work_root);
+            (nodes, files, index, targets, appearance)
         });
         cx.spawn(async move |this, cx| {
-            let (nodes, files, appearance) = scan.await;
+            let (nodes, files, index, [notes, all], appearance) = scan.await;
             let _ = this.update(cx, |this, cx| {
-                this.files = files;
+                // Saving a note does not change where links lead.
+                if this.files != files {
+                    this.files = files;
+                    this.media.set_links(index);
+                    this.media.set_link_targets(notes, all);
+                    this.redraw_active(cx);
+                }
                 timing::report("tree loaded", timing::start());
                 this.tree.update(cx, |tree, cx| tree.set_nodes(nodes, cx));
                 this.on_appearance(appearance, cx);
@@ -367,7 +401,7 @@ impl Workspace {
         }
     }
 
-    fn document_index(&self, id: EntityId) -> Option<usize> {
+    pub(crate) fn document_index(&self, id: EntityId) -> Option<usize> {
         self.documents
             .iter()
             .position(|document| document.editor.entity_id() == id)
@@ -455,7 +489,7 @@ impl Workspace {
 
     // Saving.
 
-    fn schedule_save(&mut self, ix: usize, cx: &mut Context<Self>) {
+    pub(crate) fn schedule_save(&mut self, ix: usize, cx: &mut Context<Self>) {
         let id = self.documents[ix].editor.entity_id();
         let delay = Duration::from_millis(self.config.autosave_ms);
         self.documents[ix].autosave = Some(cx.spawn(async move |this, cx| {
@@ -551,7 +585,7 @@ impl Workspace {
 
     // Tabs.
 
-    fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.open_at(path, None, window, cx);
     }
 
@@ -607,19 +641,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> usize {
         let fingerprint = Fingerprint::of(text.as_bytes());
-        let fonts = self.fonts.clone();
-        let editor = cx.new(|cx| Editor::note(text, fonts, cx));
-        let subscription =
-            cx.subscribe_in(&editor, window, |this, editor, event, _, cx| match event {
-                EditorEvent::Changed => {
-                    if let Some(ix) = this.document_index(editor.entity_id())
-                        && this.documents[ix].conflict.is_none()
-                    {
-                        this.schedule_save(ix, cx);
-                    }
-                    cx.notify();
-                }
-            });
+        let (fonts, media, live) = (self.fonts.clone(), self.media.clone(), self.live);
+        let editor = cx.new(|cx| Editor::note(text, path.clone(), live, fonts, media, cx));
+        let subscription = cx.subscribe_in(&editor, window, Self::on_editor_event);
         self.documents.push(Document {
             path: path.clone(),
             disk: Arc::new(Mutex::new(DiskState {
@@ -654,6 +678,18 @@ impl Workspace {
                 .editor
                 .update(cx, |editor, cx| editor.show_match(line, range, cx));
         }
+        let live = self.live;
+        document.editor.update(cx, |editor, cx| {
+            if editor.is_live() != live {
+                editor.set_live(live, cx);
+            }
+        });
+        if let Some((_, heading)) = self.pending_heading.take_if(|(wanted, _)| *wanted == path) {
+            document
+                .editor
+                .update(cx, |editor, cx| editor.show_heading(&heading, cx));
+        }
+        self.apply_find(false, cx);
         self.recent.retain(|recent| recent != &path);
         self.recent.insert(0, path.clone());
         self.tree.update(cx, |tree, cx| tree.reveal(&path, cx));
@@ -662,7 +698,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.active {
             Some(ix) => self.documents[ix].editor.focus_handle(cx).focus(window, cx),
             None => self.focus.focus(window, cx),
@@ -904,7 +940,7 @@ impl Workspace {
         }
     }
 
-    fn prompt(&mut self, prompt: Prompt, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn prompt(&mut self, prompt: Prompt, window: &mut Window, cx: &mut Context<Self>) {
         let fonts = self.ui_fonts.clone();
         let input = cx.new(|cx| Editor::input("Název", fonts, cx));
         if let Prompt::Rename { path } = &prompt {
@@ -956,6 +992,13 @@ impl Workspace {
                 }
             }
             Some(Modal::Closing) => cx.quit(),
+            Some(Modal::ConfirmFolder(pending)) => {
+                self.focus_editor(window, cx);
+                match std::fs::create_dir_all(&pending.dir) {
+                    Ok(()) => self.save_images(pending, cx),
+                    Err(error) => self.show(format!("Složku nejde vytvořit: {error}"), cx),
+                }
+            }
             Some(Modal::SyncLog) => self.focus_editor(window, cx),
             // The palette confirms by itself.
             other => self.modal = other,
@@ -1047,7 +1090,7 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(problems) => {
-                        this.moved(&from, &to);
+                        this.moved(&from, &to, cx);
                         let old = PathBuf::from(this.relative(&from));
                         let new = PathBuf::from(this.relative(&to));
                         this.update_appearance(move |a| a.moved(&old, &new), cx);
@@ -1069,7 +1112,7 @@ impl Workspace {
         .detach();
     }
 
-    fn moved(&mut self, from: &Path, to: &Path) {
+    fn moved(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
         let update = |path: &mut PathBuf| {
             if let Ok(rest) = path.strip_prefix(from) {
                 *path = if rest.as_os_str().is_empty() {
@@ -1081,7 +1124,11 @@ impl Workspace {
         };
         for document in &mut self.documents {
             update(&mut document.path);
-            document::lock(&document.disk).path = document.path.clone();
+            let path = document.path.clone();
+            document::lock(&document.disk).path = path.clone();
+            document
+                .editor
+                .update(cx, |editor, cx| editor.set_path(path, cx));
         }
         self.recent.iter_mut().for_each(update);
     }
@@ -1128,6 +1175,9 @@ impl Workspace {
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
             return;
+        }
+        if self.modal.is_none() && self.find.is_some() {
+            self.close_find(cx);
         }
         self.modal = None;
         self.message = None;
@@ -1483,6 +1533,13 @@ impl Workspace {
                     .child(buttons("Přejmenovat a opravit", cx))
                     .into_any_element()
             }
+            Modal::ConfirmFolder(pending) => ui::dialog("Vytvořit složku pro obrázky?")
+                .child(format!(
+                    "Složka {} zatím neexistuje. Jinou můžeš nastavit v config.toml jako attachments.",
+                    self.relative(&pending.dir)
+                ))
+                .child(buttons("Vytvořit a vložit", cx))
+                .into_any_element(),
             Modal::SyncLog => {
                 let status = self.sync_status.as_ref()?;
                 ui::dialog("Synchronizace")
@@ -1589,6 +1646,7 @@ impl Render for Workspace {
             .child(self.render_tabs(cx))
             .children(self.render_blocked(cx))
             .children(self.active.and_then(|ix| self.render_conflict(ix, cx)))
+            .children(self.render_find(cx))
             .child(match self.active {
                 Some(ix) => div()
                     .flex_1()
@@ -1640,6 +1698,17 @@ impl Render for Workspace {
                 .on_action(cx.listener(|this, _: &NewNote, window, cx| {
                     let dir = this.tree.read(cx).target_dir();
                     this.prompt(Prompt::NewNote { dir }, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &Find, window, cx| this.show_find(window, cx)))
+                .on_action(cx.listener(|this, _: &FindNext, _, cx| this.find_step(true, cx)))
+                .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.find_step(false, cx)))
+                .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
+                    this.live = !this.live;
+                    let live = this.live;
+                    if let Some(ix) = this.active {
+                        let editor = this.documents[ix].editor.clone();
+                        editor.update(cx, |editor, cx| editor.set_live(live, cx));
+                    }
                 }))
                 .on_action(cx.listener(|this, _: &Save, _, cx| this.save_all(cx)))
                 .on_action(cx.listener(|this, _: &SyncNow, _, cx| this.sync_now(cx)))

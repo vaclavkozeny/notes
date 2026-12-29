@@ -1,9 +1,13 @@
 //! Native markdown notes.
 
 mod assets;
+mod code;
 mod document;
 mod editor;
+mod embeds;
 mod keymap;
+mod math;
+mod media;
 mod palette;
 mod search_panel;
 mod sync_view;

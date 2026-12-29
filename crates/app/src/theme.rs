@@ -1,7 +1,10 @@
 //! Rosé Pine (main variant). The only place with colors.
 
 use gpui::{Hsla, rgb, rgba};
-use markdown::highlight::{Style, Token};
+use markdown::blocks::CalloutKind;
+use markdown::preview::{Style, Token};
+
+use crate::code::CodeColor;
 
 pub const BASE: u32 = 0x191724;
 pub const SURFACE: u32 = 0x1f1d2e;
@@ -16,6 +19,10 @@ pub const PINE: u32 = 0x31748f;
 pub const FOAM: u32 = 0x9ccfd8;
 pub const IRIS: u32 = 0xc4a7e7;
 pub const HIGHLIGHT: u32 = 0x403d52;
+/// Not in the palette, but callouts need more distinct colors.
+pub const BLUE: u32 = 0x6fa8dc;
+pub const GREEN: u32 = 0x95c89a;
+pub const ORANGE: u32 = 0xeba06a;
 
 /// Colors offered for folders; the names are stored in the vault.
 pub const FOLDER_COLORS: [(&str, u32); 6] = [
@@ -52,8 +59,43 @@ pub fn syntax(style: &Style) -> Hsla {
         Token::Link => IRIS,
         Token::Url => PINE,
         Token::Tag => FOAM,
-        Token::Quote | Token::Frontmatter | Token::Html => SUBTLE,
+        Token::Quote | Token::Frontmatter | Token::Html | Token::Table => SUBTLE,
         Token::Text if style.strike => MUTED,
         Token::Text => TEXT,
     })
+}
+
+/// Color and icon.
+pub fn callout(kind: CalloutKind) -> (u32, &'static str) {
+    match kind {
+        CalloutKind::Note => (BLUE, "pencil"),
+        CalloutKind::Abstract => (FOAM, "clipboard-list"),
+        CalloutKind::Info => (BLUE, "info"),
+        CalloutKind::Todo => (BLUE, "circle-check"),
+        CalloutKind::Tip => (FOAM, "flame"),
+        CalloutKind::Success => (GREEN, "check"),
+        CalloutKind::Question => (ORANGE, "circle-question-mark"),
+        CalloutKind::Warning => (ORANGE, "triangle-alert"),
+        CalloutKind::Failure => (LOVE, "x"),
+        CalloutKind::Danger => (LOVE, "zap"),
+        CalloutKind::Bug => (LOVE, "bug"),
+        CalloutKind::Example => (IRIS, "list"),
+        CalloutKind::Quote => (SUBTLE, "quote"),
+    }
+}
+
+pub fn code(kind: CodeColor) -> Hsla {
+    color(match kind {
+        CodeColor::Comment => MUTED,
+        CodeColor::String => GOLD,
+        CodeColor::Number => ROSE,
+        CodeColor::Keyword => BLUE,
+        CodeColor::Function => FOAM,
+        CodeColor::Type => IRIS,
+        CodeColor::Variable => SUBTLE,
+    })
+}
+
+pub fn with_alpha(value: u32, alpha: f32) -> Hsla {
+    color(value).opacity(alpha)
 }

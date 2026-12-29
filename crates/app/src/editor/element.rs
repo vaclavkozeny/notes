@@ -3,14 +3,16 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ContentMask, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Style, TextAlign, TextRun,
-    Window, fill, font, point, px, relative, size,
+    App, BorderStyle, Bounds, ContentMask, CursorStyle, DispatchPhase, Element, ElementId,
+    ElementInputHandler, Entity, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString,
+    Style, TextAlign, TextRun, TransformationMatrix, Window, fill, font, point, px, quad, relative,
+    size,
 };
 
 use super::Editor;
-use super::layout::Content;
+use super::layout::{Content, LINE_HEIGHT, LineLayout};
+use super::view::{BoxKind, Hit};
 use crate::{theme, timing};
 
 const SCROLLBAR: Pixels = px(8.);
@@ -42,7 +44,7 @@ impl Element for EditorElement {
         style.size.height = if editor.multiline {
             relative(1.).into()
         } else {
-            px((editor.fonts.size * 1.55).round()).into()
+            px((editor.fonts.size * LINE_HEIGHT).round()).into()
         };
         (window.request_layout(style, [], cx), ())
     }
@@ -56,8 +58,10 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Hitbox {
-        self.0
-            .update(cx, |editor, _| editor.prepare(bounds, window));
+        self.0.update(cx, |editor, cx| {
+            editor.prepare(bounds, window);
+            editor.start_background_work(cx);
+        });
         window.insert_hitbox(bounds, HitboxBehavior::Normal)
     }
 
@@ -74,6 +78,7 @@ impl Element for EditorElement {
         let focus = self.0.read(cx).focus.clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.0.clone()), cx);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            self.paint_boxes(bounds, window, cx);
             self.paint_backgrounds(bounds, window, cx);
             self.paint_text(bounds, window, cx);
             if focus.is_focused(window) && window.is_window_active() {
@@ -81,6 +86,18 @@ impl Element for EditorElement {
             }
             self.paint_scrollbar(bounds, window, cx);
         });
+        let media = self.0.read(cx).media.clone();
+        media.end_frame(window);
+        if let Some(
+            Hit::Checkbox(_)
+            | Hit::Fold(..)
+            | Hit::Link {
+                revealed: false, ..
+            },
+        ) = self.0.read(cx).hit(window.mouse_position())
+        {
+            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        }
         self.listen(hitbox, window);
         if let Some(time) = self.0.update(cx, |editor, _| editor.input_time.take()) {
             timing::report("input to painted", time);
@@ -89,9 +106,33 @@ impl Element for EditorElement {
 }
 
 impl EditorElement {
+    fn paint_boxes(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) {
+        for block in self.0.read(cx).boxes() {
+            let origin = bounds.origin + point(block.left, block.top);
+            let area = size(block.right - block.left, block.bottom - block.top);
+            let bar = Bounds::new(origin, size(px(3.), area.height));
+            match block.kind {
+                BoxKind::Quote => {
+                    window.paint_quad(fill(bar, theme::color(theme::HIGHLIGHT)));
+                }
+                BoxKind::Callout(kind) => {
+                    let color = theme::callout(kind).0;
+                    let background = theme::with_alpha(color, 0.10);
+                    let area = Bounds::new(origin, area);
+                    window.paint_quad(fill(area, background).corner_radii(px(6.)));
+                }
+                BoxKind::Code => {
+                    let background = theme::color(theme::SURFACE);
+                    let area = Bounds::new(origin, area);
+                    window.paint_quad(fill(area, background).corner_radii(px(6.)));
+                }
+            }
+        }
+    }
+
     fn paint_backgrounds(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) {
         let editor = self.0.read(cx);
-        for range in &editor.matches {
+        for range in editor.matches.iter().chain(&editor.found) {
             paint_range(editor, range, theme::search_match(), bounds, window);
         }
         if !editor.selection.is_empty() {
@@ -113,19 +154,64 @@ impl EditorElement {
             .iter()
             .map(|line| (line.y, line.layout.clone()))
             .collect();
+        let media = editor.media.clone();
+        let right = bounds.right() - super::RIGHT_MARGIN;
         for (y, layout) in lines {
-            for (ix, row) in layout.rows.iter().enumerate() {
-                let baseline = origin.y + y + layout.row_height * ix as f32 + layout.baseline;
+            let top = origin.y + y;
+            for row in &layout.rows {
+                let baseline = top + row.top + row.baseline;
                 for fragment in &row.fragments {
-                    let Content::Text(text) = &fragment.content else {
-                        continue;
-                    };
-                    let position = point(origin.x + fragment.x, baseline - text.ascent);
-                    let height = text.ascent + text.descent;
-                    // Fails only when a glyph cannot be rasterized.
-                    let _ = text.paint(position, height, TextAlign::Left, None, window, cx);
+                    let x = origin.x + fragment.x;
+                    if let Some(background) = fragment.background {
+                        let text_top = baseline - layout.text_baseline + px(3.);
+                        let area = size(fragment.width, layout.text_height - px(6.));
+                        window.paint_quad(fill(Bounds::new(point(x, text_top), area), background));
+                    }
+                    match &fragment.content {
+                        Content::Text(text) | Content::Label(text) => {
+                            let position = point(x, baseline - text.ascent);
+                            let height = text.ascent + text.descent;
+                            // Fails only when a glyph cannot be rasterized.
+                            let _ = text.paint(position, height, TextAlign::Left, None, window, cx);
+                        }
+                        Content::Tab => {}
+                        Content::Rule => {
+                            let middle = top + row.top + row.height / 2.;
+                            let line = Bounds::new(point(x, middle), size(fragment.width, px(1.)));
+                            window.paint_quad(fill(line, theme::color(theme::HIGHLIGHT)));
+                        }
+                        Content::Checkbox(done) => {
+                            let side = (layout.text_height * 0.62).round();
+                            let middle = baseline - layout.text_baseline + layout.text_height / 2.;
+                            let place = snap(point(x, middle - side / 2.), window);
+                            paint_checkbox(Bounds::new(place, size(side, side)), *done, window, cx);
+                        }
+                        Content::Image { image, height } => {
+                            // The bottom of a picture lies on the baseline.
+                            let place = point(x, baseline - fragment.ascent());
+                            let place = snap(place, window);
+                            let area = Bounds::new(place, size(fragment.width, *height));
+                            media.painted(image);
+                            let _ = window.paint_image(
+                                area,
+                                area,
+                                Default::default(),
+                                image.clone(),
+                                0,
+                                false,
+                            );
+                        }
+                    }
                 }
             }
+            if let Some(below) = &layout.below {
+                let place = snap(point(origin.x + below.x, top + below.top), window);
+                let area = Bounds::new(place, size(below.width, below.height));
+                media.painted(&below.image);
+                let image = below.image.clone();
+                let _ = window.paint_image(area, area, Default::default(), image, 0, false);
+            }
+            paint_title(&layout, point(origin.x, top), right, window, cx);
         }
     }
 
@@ -133,17 +219,13 @@ impl EditorElement {
         let editor = self.0.read(cx);
         let head = editor.selection.head;
         let line = editor.buffer.line_of(head);
-        let Some(line) = editor.visible.iter().find(|visible| visible.line == line) else {
+        if !editor.visible.iter().any(|visible| visible.line == line) {
             return;
-        };
-        let layout = &line.layout;
-        let row = layout.row_of(head - line.start);
-        let x = layout.rows[row].x_for_offset(head - line.start) - editor.scroll_x;
-        let y = line.y + layout.row_height * row as f32;
-        window.paint_quad(fill(
-            Bounds::new(bounds.origin + point(x, y), size(px(2.), layout.row_height)),
-            theme::color(theme::GOLD),
-        ));
+        }
+        if let Some(cursor) = editor.cursor_bounds(head) {
+            let area = Bounds::new(bounds.origin + cursor.origin, cursor.size);
+            window.paint_quad(fill(area, theme::color(theme::GOLD)));
+        }
     }
 
     fn paint_scrollbar(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) {
@@ -186,7 +268,18 @@ impl EditorElement {
             cx.stop_propagation();
         });
         let editor = self.0.clone();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        let hovered = hitbox.clone();
+        let was_link = self.0.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && event.pressed_button.is_none() {
+                // The pointer changes only when something is painted.
+                was_link.update(cx, |editor, cx| {
+                    let over = hovered.is_hovered(window) && editor.hit(event.position).is_some();
+                    if std::mem::replace(&mut editor.hovering, over) != over {
+                        cx.notify();
+                    }
+                });
+            }
             if phase == DispatchPhase::Bubble && event.pressed_button == Some(MouseButton::Left) {
                 editor.update(cx, |editor, cx| {
                     if editor.dragging_scrollbar {
@@ -209,6 +302,76 @@ impl EditorElement {
     }
 }
 
+/// Moves to a whole device pixel, so that bitmaps stay sharp.
+fn snap(place: gpui::Point<Pixels>, window: &Window) -> gpui::Point<Pixels> {
+    let scale = window.scale_factor();
+    let snap = |value: Pixels| px((f32::from(value) * scale).round() / scale);
+    point(snap(place.x), snap(place.y))
+}
+
+fn paint_icon(
+    name: &'static str,
+    area: Bounds<Pixels>,
+    color: Hsla,
+    window: &mut Window,
+    cx: &App,
+) {
+    let unit = TransformationMatrix::unit();
+    let _ = window.paint_svg(area, name.into(), None, unit, color, cx);
+}
+
+fn paint_checkbox(area: Bounds<Pixels>, done: bool, window: &mut Window, cx: &App) {
+    let (background, border) = if done {
+        (theme::color(theme::IRIS), theme::IRIS)
+    } else {
+        (gpui::transparent_black(), theme::MUTED)
+    };
+    window.paint_quad(quad(
+        area,
+        px(4.),
+        background,
+        px(1.5),
+        theme::color(border),
+        BorderStyle::Solid,
+    ));
+    if done {
+        paint_icon("check", area, theme::color(theme::BASE), window, cx);
+    }
+}
+
+/// Icon of a callout and the arrow for folding.
+fn paint_title(
+    layout: &LineLayout,
+    origin: gpui::Point<Pixels>,
+    right: Pixels,
+    window: &mut Window,
+    cx: &App,
+) {
+    let (Some(title), Some(row)) = (&layout.title, layout.rows.first()) else {
+        return;
+    };
+    let (color, icon) = theme::callout(title.kind);
+    let side = px(16.);
+    let middle = origin.y + row.top + row.baseline - layout.text_baseline + layout.text_height / 2.;
+    let left = origin.x + row.left() - px(24.);
+    let area = |x| Bounds::new(point(x, middle - side / 2.), size(side, side));
+    paint_icon(icon, area(left), theme::color(color), window, cx);
+    if let Some(folded) = title.folded {
+        let arrow = if folded {
+            "chevron-right"
+        } else {
+            "chevron-down"
+        };
+        paint_icon(
+            arrow,
+            area(right - px(28.)),
+            theme::color(color),
+            window,
+            cx,
+        );
+    }
+}
+
 fn paint_range(
     editor: &Editor,
     range: &Range<usize>,
@@ -225,19 +388,18 @@ fn paint_range(
             if range.end <= start || range.start > end || (range.start == end && !last) {
                 continue;
             }
+            if row.height == px(0.) {
+                continue;
+            }
             let from = row.x_for_offset(range.start.max(start) - line.start);
             let mut to = row.x_for_offset(range.end.min(end) - line.start);
             if last && range.end > end {
                 // Show that the line break is selected too.
                 to += px(6.);
             }
-            let origin = bounds.origin
-                + point(
-                    from - editor.scroll_x,
-                    line.y + layout.row_height * ix as f32,
-                );
+            let origin = bounds.origin + point(from - editor.scroll_x, line.y + row.top);
             window.paint_quad(fill(
-                Bounds::new(origin, size(to - from, layout.row_height)),
+                Bounds::new(origin, size(to - from, row.height)),
                 color,
             ));
         }

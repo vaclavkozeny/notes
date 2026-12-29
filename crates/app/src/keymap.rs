@@ -43,6 +43,9 @@ actions!(
         Cut,
         Copy,
         Paste,
+        Bold,
+        Italic,
+        InsertLink,
     ]
 );
 
@@ -51,6 +54,11 @@ actions!(
     [
         QuickOpen,
         SearchNotes,
+        Find,
+        FindNext,
+        FindPrevious,
+        FindBack,
+        TogglePreview,
         ShowFiles,
         ToggleSidebar,
         NewNote,
@@ -175,6 +183,14 @@ fn entries() -> Vec<Entry> {
         e("cut", &["ctrl-x", "shift-delete"], EDITOR, Cut),
         e("copy", &["ctrl-c", "ctrl-insert"], EDITOR, Copy),
         e("paste", &["ctrl-v", "shift-insert"], EDITOR, Paste),
+        e("bold", &["ctrl-b"], NOTE, Bold),
+        e("italic", &["ctrl-i"], NOTE, Italic),
+        e("insert_link", &["ctrl-k"], NOTE, InsertLink),
+        e("toggle_preview", &["ctrl-e"], "", TogglePreview),
+        e("find", &["ctrl-f"], "", Find),
+        e("find_next", &["f3"], "", FindNext),
+        e("find_previous", &["shift-f3"], "", FindPrevious),
+        e("find_back", &["shift-enter"], "FindBar", FindBack),
         e("quick_open", &["ctrl-p"], "", QuickOpen),
         e("search_notes", &["ctrl-shift-f"], "", SearchNotes),
         e("show_files", &["ctrl-shift-t"], "", ShowFiles),

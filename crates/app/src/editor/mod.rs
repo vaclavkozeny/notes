@@ -3,33 +3,49 @@
 
 mod element;
 mod layout;
+mod popup;
+#[cfg(test)]
+mod tests;
+mod view;
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    KeyContext, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, ScrollEvent,
-    SharedString, UTF16Selection, Window, div, point, prelude::*, px, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, EntityInputHandler, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, Image, KeyContext, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, Render, ScrollEvent, SharedString, UTF16Selection, Window,
+    anchored, deferred, div, point, prelude::*, px, size,
 };
-use markdown::highlight::{self, LineState};
+use markdown::blocks::{Blocks, Role};
 use markdown::list::{self, Enter};
+use markdown::preview::{self, Kind, Piece, Projection};
 use notes_core::buffer::{Buffer, EditKind, Selection};
+use notes_core::search::Query;
 use unicode_segmentation::GraphemeCursor;
 
 use crate::keymap::*;
+use crate::media::Media;
+use crate::{assets, theme};
 use element::EditorElement;
 pub use layout::Fonts;
-use layout::LineLayout;
+use layout::{Env, LineLayout, Spec};
+use popup::Popup;
+pub use view::LinkTarget;
+use view::{CodeCache, FoldKey, Hit};
 
 /// Room for the scroll bar.
 const RIGHT_MARGIN: Pixels = px(20.);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum EditorEvent {
     Changed,
+    Follow(LinkTarget),
+    PasteImage(Image),
+    DropFiles(Vec<PathBuf>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +58,7 @@ enum Reveal {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct LayoutKey {
     text: String,
-    state: LineState,
-    first: bool,
+    spec: Spec,
 }
 
 /// First visible line and how much of it is scrolled away.
@@ -78,8 +93,27 @@ pub struct Editor {
     placeholder: SharedString,
     fonts: Fonts,
 
-    states: Vec<LineState>,
-    states_revision: Option<u64>,
+    /// Path of the note, links are relative to it.
+    path: PathBuf,
+    media: Rc<Media>,
+    media_generation: u64,
+    /// Live preview, otherwise highlighted source.
+    live: bool,
+    blocks: Blocks,
+    blocks_revision: Option<u64>,
+    code: CodeCache,
+    folds: HashMap<FoldKey, bool>,
+    /// Selection from before the mouse button was pressed.
+    frozen: Option<Selection>,
+    pressed_link: Option<LinkTarget>,
+    popup: Option<Popup>,
+    /// The mouse is over something that can be clicked.
+    hovering: bool,
+    find: Option<Query>,
+    found: Vec<Range<usize>>,
+    found_revision: Option<u64>,
+    /// Keeps a line at this height although lines above it change.
+    anchor: Option<(usize, Pixels)>,
     scroll: ScrollPosition,
     scroll_x: Pixels,
     reveal: Option<Reveal>,
@@ -96,8 +130,19 @@ pub struct Editor {
 impl EventEmitter<EditorEvent> for Editor {}
 
 impl Editor {
-    pub fn note(text: String, fonts: Fonts, cx: &mut Context<Self>) -> Self {
-        Self::new(text, true, "".into(), fonts, cx)
+    pub fn note(
+        text: String,
+        path: PathBuf,
+        live: bool,
+        fonts: Fonts,
+        media: Rc<Media>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(text, true, "".into(), fonts, cx);
+        this.path = path;
+        this.media = media;
+        this.live = live;
+        this
     }
 
     pub fn input(placeholder: &'static str, fonts: Fonts, cx: &mut Context<Self>) -> Self {
@@ -123,8 +168,22 @@ impl Editor {
             multiline,
             placeholder,
             fonts,
-            states: Vec::new(),
-            states_revision: None,
+            path: PathBuf::new(),
+            media: Rc::default(),
+            media_generation: 0,
+            live: false,
+            blocks: Blocks::default(),
+            blocks_revision: None,
+            code: CodeCache::default(),
+            folds: HashMap::new(),
+            frozen: None,
+            pressed_link: None,
+            popup: None,
+            hovering: false,
+            find: None,
+            found: Vec::new(),
+            found_revision: None,
+            anchor: None,
             scroll: ScrollPosition::default(),
             scroll_x: px(0.),
             reveal: None,
@@ -143,6 +202,80 @@ impl Editor {
 
     pub fn revision(&self) -> u64 {
         self.buffer.revision()
+    }
+
+    pub fn set_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.path = path;
+        self.cache.clear();
+        cx.notify();
+    }
+
+    /// Highlights all matches, `None` removes them.
+    pub fn set_find(&mut self, query: Option<Query>, cx: &mut Context<Self>) {
+        self.find = query;
+        self.found_revision = None;
+        self.update_found();
+        cx.notify();
+    }
+
+    fn update_found(&mut self) {
+        if self.found_revision == Some(self.buffer.revision()) {
+            return;
+        }
+        self.found_revision = Some(self.buffer.revision());
+        self.found = match &self.find {
+            None => Vec::new(),
+            Some(query) => query
+                .search_text(self.buffer.text())
+                .into_iter()
+                .flat_map(|found| {
+                    let start = self.buffer.line_range(found.line).start;
+                    let ranges = found.ranges.into_iter();
+                    ranges.map(move |range| start + range.start..start + range.end)
+                })
+                .collect(),
+        };
+    }
+
+    /// Number of the selected match from 1 and their count.
+    pub fn find_position(&self) -> (usize, usize) {
+        let selected = self.selection.range();
+        let current = self.found.iter().position(|range| *range == selected);
+        (current.map_or(0, |ix| ix + 1), self.found.len())
+    }
+
+    /// Selects a match; `None` stays at the cursor if there is one.
+    pub fn find_next(&mut self, forward: Option<bool>, cx: &mut Context<Self>) {
+        self.update_found();
+        let selected = self.selection.range();
+        let next = match forward {
+            Some(false) => {
+                (self.found.iter().rfind(|range| range.end <= selected.start)).or(self.found.last())
+            }
+            _ => {
+                let from = if forward.is_some() {
+                    selected.end
+                } else {
+                    selected.start
+                };
+                (self.found.iter().find(|range| range.start >= from)).or(self.found.first())
+            }
+        };
+        if let Some(range) = next.cloned() {
+            self.move_to(range.start, false, cx);
+            self.move_to(range.end, true, cx);
+            self.reveal = Some(Reveal::Center);
+        }
+    }
+
+    pub fn selected_text(&self) -> &str {
+        &self.text()[self.selection.range()]
+    }
+
+    /// Inserts at the cursor as one step of undo.
+    pub fn insert_at_cursor(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.buffer.break_undo();
+        self.insert(text, EditKind::Other, cx);
     }
 
     /// Line and column for the status bar, both from 1.
@@ -182,6 +315,8 @@ impl Editor {
             head: shift(self.selection.head),
         };
         self.marked = None;
+        self.frozen = None;
+        self.popup = None;
         self.matches.clear();
         cx.notify();
     }
@@ -212,6 +347,8 @@ impl Editor {
 
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.goal_x = None;
+        self.popup = None;
+        self.frozen = None;
         self.matches.clear();
         self.reveal = Some(Reveal::Nearest);
         cx.emit(EditorEvent::Changed);
@@ -244,9 +381,17 @@ impl Editor {
         self.goal_x = None;
         self.marked = None;
         self.matches.clear();
+        self.popup = None;
         self.reveal = Some(Reveal::Nearest);
         self.buffer.break_undo();
+        self.keep_cursor_in_place();
         cx.notify();
+    }
+
+    fn keep_cursor_in_place(&mut self) {
+        let line = self.buffer.line_of(self.selection.head);
+        let visible = self.visible.iter().find(|visible| visible.line == line);
+        self.anchor = visible.map(|visible| (line, visible.y));
     }
 
     // Positions in the text.
@@ -383,6 +528,16 @@ impl Editor {
         }
     }
 
+    /// Place of the cursor at `offset`, relative to the editor.
+    fn cursor_bounds(&self, offset: usize) -> Option<Bounds<Pixels>> {
+        let line = self.visible.iter().rfind(|line| line.start <= offset)?;
+        let relative = offset - line.start;
+        let row = line.layout.row_of(relative);
+        let (top, height) = line.layout.cursor(row);
+        let x = line.layout.rows[row].x_for_offset(relative) - self.scroll_x;
+        Some(Bounds::new(point(x, line.y + top), size(px(2.), height)))
+    }
+
     fn page_rows(&self) -> isize {
         let row = px(self.fonts.size * 1.55);
         ((self.bounds.size.height / row) as isize - 2).max(1)
@@ -393,7 +548,7 @@ impl Editor {
         let line = self
             .visible
             .iter()
-            .find(|line| local.y < line.y + line.layout.height())
+            .find(|line| local.y < line.y + line.layout.height)
             .or(self.visible.last())?;
         let row = line.layout.row_at(local.y - line.y);
         Some(self.offset_in_row(line.line, &line.layout, row, local.x + self.scroll_x))
@@ -401,21 +556,13 @@ impl Editor {
 
     // Layout and scrolling.
 
-    fn update_states(&mut self) {
-        if self.states_revision == Some(self.buffer.revision()) {
-            return;
-        }
-        self.states_revision = Some(self.buffer.revision());
-        self.states = if self.multiline {
-            let lines = (0..self.buffer.line_count()).map(|line| self.buffer.line(line));
-            highlight::line_states(lines)
-        } else {
-            vec![LineState::Normal]
-        };
-    }
-
     fn line_layout(&mut self, line: usize, window: &Window) -> Rc<LineLayout> {
-        self.update_states();
+        self.update_blocks();
+        let spec = if self.multiline {
+            self.spec(line)
+        } else {
+            Spec::default()
+        };
         let range = self.buffer.line_range(line);
         let text = &self.buffer.text()[range.clone()];
         let marked = self
@@ -425,8 +572,7 @@ impl Editor {
             .map(|m| m.start - range.start..m.end - range.start);
         let key = LayoutKey {
             text: text.to_owned(),
-            state: self.states[line],
-            first: line == 0,
+            spec,
         };
         if marked.is_none() {
             if let Some(layout) = self.cache.get(&key) {
@@ -437,21 +583,25 @@ impl Editor {
                 return layout;
             }
         }
-        let spans = if self.multiline {
-            highlight::highlight(text, key.state, key.first)
+        let spec = &key.spec;
+        let projection = if self.multiline {
+            preview::project(text, spec.role, spec.prefix, &spec.view)
         } else {
-            vec![highlight::Span {
-                range: 0..text.len(),
-                style: Default::default(),
-            }]
+            plain(text)
         };
         let width = self
             .multiline
-            .then_some((self.bounds.size.width - RIGHT_MARGIN).max(px(40.)));
+            .then_some((self.bounds.size.width - RIGHT_MARGIN).max(px(60.)));
+        let env = Env {
+            fonts: &self.fonts,
+            media: &self.media,
+            source: &self.path,
+            width,
+            window,
+        };
         let cacheable = marked.is_none();
-        let layout = layout::lay_out(text, &spans, marked, width, &self.fonts, window);
-        let layout = Rc::new(layout);
-        if cacheable {
+        let layout = Rc::new(layout::lay_out(text, projection, spec, marked, &env));
+        if cacheable && !layout.pending {
             self.cache.insert(key, layout.clone());
         }
         layout
@@ -465,10 +615,22 @@ impl Editor {
             self.cache_width = Some(bounds.size.width);
             self.old_cache.clear();
         }
+        if self.media_generation != self.media.generation() {
+            self.media_generation = self.media.generation();
+            self.old_cache.clear();
+        }
         if !self.multiline {
             return self.prepare_input(window);
         }
-        self.scroll.line = self.scroll.line.min(self.buffer.line_count() - 1);
+        self.update_found();
+        let last = self.buffer.line_count() - 1;
+        self.scroll.line = self.scroll.line.min(last);
+        if let Some((line, y)) = self.anchor.take()
+            && line <= last
+        {
+            self.scroll = ScrollPosition { line, offset: -y };
+            self.normalize_scroll(window);
+        }
         if let Some(reveal) = self.reveal.take() {
             self.reveal_cursor(reveal, window);
         }
@@ -481,7 +643,7 @@ impl Editor {
                 break;
             }
             let layout = self.line_layout(line, window);
-            let height = layout.height();
+            let height = layout.height;
             self.visible.push(VisibleLine {
                 line,
                 start: self.buffer.line_range(line).start,
@@ -508,21 +670,28 @@ impl Editor {
     fn normalize_scroll(&mut self, window: &Window) {
         while self.scroll.offset < px(0.) && self.scroll.line > 0 {
             self.scroll.line -= 1;
-            let height = self.line_layout(self.scroll.line, window).height();
+            let height = self.line_layout(self.scroll.line, window).height;
             self.scroll.offset += height;
         }
         self.scroll.offset = self.scroll.offset.max(px(0.));
         loop {
             let layout = self.line_layout(self.scroll.line, window);
-            if self.scroll.offset < layout.height() {
+            if self.scroll.offset < layout.height {
                 break;
             }
             if self.scroll.line + 1 == self.buffer.line_count() {
                 // The last row always stays visible.
-                self.scroll.offset = layout.height() - layout.row_height;
+                let last = layout.rows.last().map_or(px(0.), |row| row.height);
+                self.scroll.offset = (layout.height - last).max(px(0.));
+                // Folded lines have no rows to show.
+                while self.scroll.line > 0
+                    && self.line_layout(self.scroll.line, window).height == px(0.)
+                {
+                    self.scroll.line -= 1;
+                }
                 break;
             }
-            self.scroll.offset -= layout.height();
+            self.scroll.offset -= layout.height;
             self.scroll.line += 1;
         }
     }
@@ -532,10 +701,10 @@ impl Editor {
         let layout = self.line_layout(line, window);
         let start = self.buffer.line_range(line).start;
         let row = layout.row_of(self.selection.head.saturating_sub(start));
-        let top = layout.row_height * row as f32;
+        let (top, height) = layout.cursor(row);
         let viewport = self.bounds.size.height;
         let space_above = match reveal {
-            Reveal::Center => (viewport - layout.row_height) / 2.,
+            Reveal::Center => (viewport - height) / 2.,
             Reveal::Nearest => {
                 if (line, top) < (self.scroll.line, self.scroll.offset) {
                     self.scroll = ScrollPosition { line, offset: top };
@@ -546,12 +715,12 @@ impl Editor {
                     if y > viewport {
                         break;
                     }
-                    y += self.line_layout(above, window).height();
+                    y += self.line_layout(above, window).height;
                 }
-                if y + layout.row_height <= viewport {
+                if y + height <= viewport {
                     return;
                 }
-                viewport - layout.row_height
+                viewport - height
             }
         };
         self.scroll = ScrollPosition {
@@ -589,6 +758,22 @@ impl Editor {
             }
             return;
         }
+        self.pressed_link = None;
+        if event.click_count == 1 && !event.modifiers.shift {
+            match self.hit(event.position) {
+                Some(Hit::Checkbox(offset)) => return self.toggle_checkbox(offset, cx),
+                Some(Hit::Fold(key, folded)) => {
+                    self.folds.insert(key, !folded);
+                    return cx.notify();
+                }
+                Some(Hit::Link { target, revealed }) if !revealed || event.modifiers.control => {
+                    self.pressed_link = Some(target);
+                }
+                _ => {}
+            }
+        }
+        // Until the button is released, so that the text stays in place.
+        self.frozen.get_or_insert(self.selection);
         let range = match event.click_count {
             2 => self.word_at(offset),
             3.. => {
@@ -612,6 +797,7 @@ impl Editor {
         self.move_to(range.end, true, cx);
         // The clicked place is visible already.
         self.reveal = None;
+        self.anchor = None;
     }
 
     fn mouse_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -650,6 +836,20 @@ impl Editor {
     }
 
     fn mouse_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(target) = self.pressed_link.take()
+            && self.selection.is_empty()
+        {
+            // Following a link does not move the cursor to it.
+            self.selection = self.frozen.take().unwrap_or(self.selection);
+            self.drag_origin = None;
+            cx.emit(EditorEvent::Follow(target));
+            return cx.notify();
+        }
+        if self.frozen.take().is_some() {
+            self.keep_cursor_in_place();
+            self.reveal = Some(Reveal::Nearest);
+            cx.notify();
+        }
         if self.drag_origin.take().is_some() && !self.selection.is_empty() {
             let text = self.text()[self.selection.range()].to_owned();
             cx.write_to_primary(ClipboardItem::new_string(text));
@@ -680,11 +880,11 @@ impl Editor {
     fn new_line(&mut self, cx: &mut Context<Self>) {
         let line = self.buffer.line_of(self.selection.range().start);
         let range = self.buffer.line_range(line);
-        self.update_states();
+        self.update_blocks();
         let column = self.selection.range().start.min(range.end) - range.start;
         let text = self.buffer.line(line);
-        let action = match self.states[line] {
-            LineState::Normal => list::on_enter(text),
+        let action = match self.blocks.lines[line].role {
+            Role::Text => list::on_enter(text),
             _ => Enter::Continue(leading_space(text).to_owned()),
         };
         match action {
@@ -789,6 +989,19 @@ impl Editor {
     }
 }
 
+/// Input fields show their text as it is.
+fn plain(text: &str) -> Projection {
+    let whole = Piece {
+        range: 0..text.len(),
+        style: Default::default(),
+        kind: Kind::Text,
+    };
+    Projection {
+        pieces: Vec::from_iter((!text.is_empty()).then_some(whole)),
+        ..Projection::default()
+    }
+}
+
 fn leading_space(text: &str) -> &str {
     &text[..text.len() - text.trim_start_matches([' ', '\t']).len()]
 }
@@ -851,6 +1064,7 @@ impl EntityInputHandler for Editor {
         }
         let range = self.input_range(range);
         self.replace(range, text, EditKind::Typing, cx);
+        self.update_popup();
     }
 
     fn replace_and_mark_text_in_range(
@@ -883,15 +1097,8 @@ impl EntityInputHandler for Editor {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let offset = self.offset_from_utf16(range.start);
-        let line = self.visible.iter().rfind(|line| line.start <= offset)?;
-        let relative = offset - line.start;
-        let row = line.layout.row_of(relative);
-        let x = line.layout.rows[row].x_for_offset(relative) - self.scroll_x;
-        let y = line.y + line.layout.row_height * row as f32;
-        Some(Bounds::new(
-            bounds.origin + point(x, y),
-            size(px(1.), line.layout.row_height),
-        ))
+        let cursor = self.cursor_bounds(offset)?;
+        Some(Bounds::new(bounds.origin + cursor.origin, cursor.size))
     }
 
     fn character_index_for_point(
@@ -901,6 +1108,74 @@ impl EntityInputHandler for Editor {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         self.offset_at(position).map(|offset| self.to_utf16(offset))
+    }
+}
+
+impl Editor {
+    fn render_popup(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let popup = self.popup.as_ref()?;
+        let place = self.cursor_bounds(popup.range.start)?;
+        let position = self.bounds.origin + place.bottom_left() + point(px(0.), px(4.));
+        let items = popup.items.iter().enumerate().map(|(ix, item)| {
+            div()
+                .id(ix)
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .when(ix == popup.selected, |div| {
+                    div.bg(theme::color(theme::HIGHLIGHT))
+                })
+                .children(
+                    item.icon
+                        .map(|(name, color)| assets::icon(name, 15., theme::color(color))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(item.label.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(theme::color(theme::MUTED))
+                        .child(item.detail.clone()),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(popup) = &mut this.popup {
+                            popup.selected = ix;
+                        }
+                        this.confirm_popup(cx);
+                    }),
+                )
+        });
+        let list = div()
+            .id("popup")
+            .occlude()
+            .w(px(340.))
+            .max_h(px(264.))
+            .overflow_y_scroll()
+            .track_scroll(&popup.scroll)
+            .p_1()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .bg(theme::color(theme::OVERLAY))
+            .border_1()
+            .border_color(theme::color(theme::HIGHLIGHT))
+            .shadow_lg()
+            .children(items);
+        Some(deferred(
+            anchored().position(position).snap_to_window().child(list),
+        ))
     }
 }
 
@@ -933,7 +1208,10 @@ macro_rules! vertical {
         $div$(
             .on_action($cx.listener(|this: &mut Editor, _: &$move, window, cx| {
                 let rows: fn(&Editor) -> isize = $rows;
-                this.move_vertically(rows(this), false, window, cx)
+                let rows = rows(this);
+                if !this.move_in_popup(rows > 0, cx) {
+                    this.move_vertically(rows, false, window, cx)
+                }
             }))
             .on_action($cx.listener(|this: &mut Editor, _: &$select, window, cx| {
                 let rows: fn(&Editor) -> isize = $rows;
@@ -1000,7 +1278,42 @@ impl Render for Editor {
                 this.reveal = None;
             }))
             .on_action(cx.listener(|this, _: &Backspace, _, cx| {
-                this.delete_to(this.previous(this.selection.head), cx)
+                let had_popup = this.popup.is_some();
+                this.delete_to(this.previous(this.selection.head), cx);
+                if had_popup {
+                    this.update_popup();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Cancel, _, cx| {
+                if this.popup.take().is_some() {
+                    cx.notify();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Bold, _, cx| {
+                if this.multiline {
+                    this.toggle_marker("**", cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Italic, _, cx| {
+                if this.multiline {
+                    this.toggle_marker("*", cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &InsertLink, _, cx| {
+                if this.multiline {
+                    this.insert_link(cx)
+                }
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if !this.multiline {
+                    return;
+                }
+                if let Some(offset) = this.offset_at(window.mouse_position()) {
+                    this.move_to(offset, false, cx);
+                }
+                cx.emit(EditorEvent::DropFiles(paths.paths().to_vec()));
             }))
             .on_action(cx.listener(|this, _: &Delete, _, cx| {
                 this.delete_to(this.next(this.selection.head), cx)
@@ -1011,8 +1324,16 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &DeleteWordRight, _, cx| {
                 this.delete_to(this.word_right(this.selection.head), cx)
             }))
-            .on_action(cx.listener(|this, _: &NewLine, _, cx| this.new_line(cx)))
-            .on_action(cx.listener(|this, _: &Indent, _, cx| this.indent(false, cx)))
+            .on_action(cx.listener(|this, _: &NewLine, _, cx| {
+                if !this.confirm_popup(cx) {
+                    this.new_line(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Indent, _, cx| {
+                if !this.confirm_popup(cx) {
+                    this.indent(false, cx)
+                }
+            }))
             .on_action(cx.listener(|this, _: &Outdent, _, cx| this.indent(true, cx)))
             .on_action(cx.listener(|this, _: &Undo, _, cx| {
                 let selection = this.buffer.undo();
@@ -1031,8 +1352,18 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|this, _: &Paste, _, cx| {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    this.insert_text(&text, cx)
+                let Some(item) = cx.read_from_clipboard() else {
+                    return;
+                };
+                if let Some(text) = item.text() {
+                    return this.insert_text(&text, cx);
+                }
+                let image = item.into_entries().find_map(|entry| match entry {
+                    ClipboardEntry::Image(image) => Some(image),
+                    _ => None,
+                });
+                if let Some(image) = image.filter(|_| this.multiline) {
+                    cx.emit(EditorEvent::PasteImage(image));
                 }
             }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
@@ -1045,5 +1376,6 @@ impl Render for Editor {
             .w_full()
             .when(self.multiline, |div| div.h_full())
             .child(EditorElement(cx.entity()))
+            .children(self.render_popup(cx))
     }
 }

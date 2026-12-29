@@ -1,4 +1,6 @@
-//! Markdown understanding for the editor, independent of the UI.
+//! Markdown understanding without any UI: block structure, projection of
+//! lines for live preview and editing helpers.
 
-pub mod highlight;
+pub mod blocks;
 pub mod list;
+pub mod preview;

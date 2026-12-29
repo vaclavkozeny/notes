@@ -158,22 +158,27 @@ fn is_external(target: &str) -> bool {
 }
 
 /// Resolves link targets the way Obsidian does.
-pub struct LinkIndex<'a> {
-    vault: &'a Vault,
+#[derive(Debug, Default)]
+pub struct LinkIndex {
+    vault_root: PathBuf,
     /// Lower-case file name -> files with that name.
-    by_name: HashMap<String, Vec<&'a Path>>,
+    by_name: HashMap<String, Vec<PathBuf>>,
 }
 
-impl<'a> LinkIndex<'a> {
-    pub fn new(vault: &'a Vault, files: impl IntoIterator<Item = &'a Path>) -> Self {
-        let mut by_name: HashMap<String, Vec<&Path>> = HashMap::new();
+impl LinkIndex {
+    pub fn new<'a>(vault: &Vault, files: impl IntoIterator<Item = &'a Path>) -> Self {
+        let mut by_name: HashMap<String, Vec<PathBuf>> = HashMap::new();
         for file in files {
-            by_name.entry(name_key(file)).or_default().push(file);
+            let files = by_name.entry(name_key(file)).or_default();
+            files.push(file.to_path_buf());
         }
-        Self { vault, by_name }
+        Self {
+            vault_root: vault.vault_root.clone(),
+            by_name,
+        }
     }
 
-    pub fn resolve(&self, target: &str, kind: LinkKind, source: &Path) -> Option<&'a Path> {
+    pub fn resolve(&self, target: &str, kind: LinkKind, source: &Path) -> Option<&Path> {
         let decoded;
         let target = match kind {
             LinkKind::Wiki => target,
@@ -187,14 +192,14 @@ impl<'a> LinkIndex<'a> {
             .or_else(|| self.find(target, source))
     }
 
-    fn find(&self, target: &str, source: &Path) -> Option<&'a Path> {
+    fn find(&self, target: &str, source: &Path) -> Option<&Path> {
         let target = Path::new(target);
         let candidates = self.by_name.get(&name_key(target))?;
         let source_dir = source.parent()?;
         let exact = |path: PathBuf| {
             candidates
                 .iter()
-                .copied()
+                .map(PathBuf::as_path)
                 .find(|file| lower(file) == lower(&path))
         };
         if target
@@ -205,14 +210,14 @@ impl<'a> LinkIndex<'a> {
         }
         if target.components().count() > 1
             && let Some(found) =
-                exact(self.vault.vault_root.join(target)).or_else(|| exact(source_dir.join(target)))
+                exact(self.vault_root.join(target)).or_else(|| exact(source_dir.join(target)))
         {
             return Some(found);
         }
         let suffix = format!("/{}", lower(target));
         candidates
             .iter()
-            .copied()
+            .map(PathBuf::as_path)
             .filter(|file| lower(file).ends_with(&suffix))
             .min_by_key(|file| {
                 (
@@ -232,7 +237,7 @@ impl<'a> LinkIndex<'a> {
         let path = if unique {
             Path::new(file.file_name().unwrap_or_default())
         } else {
-            file.strip_prefix(&self.vault.vault_root).unwrap_or(file)
+            file.strip_prefix(&self.vault_root).unwrap_or(file)
         };
         path.to_string_lossy().into_owned()
     }
@@ -362,10 +367,10 @@ fn rewrite(
             let decoded = percent_decode_str(old_target).decode_utf8_lossy();
             let from_root = decoded.contains('/')
                 && !decoded.starts_with('.')
-                && file.starts_with(&index.vault.vault_root)
+                && file.starts_with(&index.vault_root)
                 && !source.parent().is_some_and(|dir| file.starts_with(dir));
             let path = if from_root {
-                let path = file.strip_prefix(&index.vault.vault_root).unwrap_or(file);
+                let path = file.strip_prefix(&index.vault_root).unwrap_or(file);
                 path.to_path_buf()
             } else {
                 relative(source.parent().unwrap_or(source), file)

@@ -3,18 +3,29 @@
 //! lines change.
 
 use std::ops::Range;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    Font, FontStyle, FontWeight, Pixels, ShapedLine, SharedString, StrikethroughStyle, TextRun,
-    UnderlineStyle, Window, font, px,
+    Font, FontStyle, FontWeight, Hsla, Pixels, RenderImage, ShapedLine, SharedString,
+    StrikethroughStyle, TextRun, UnderlineStyle, Window, font, px,
 };
-use markdown::highlight::{Span, Style, Token};
+use markdown::blocks::{CalloutKind, Role};
+use markdown::preview::{Kind, Piece, Projection, Style, Target, Token, View};
+use notes_core::links::LinkKind;
 
-use crate::theme;
+use crate::code::LineColors;
+use crate::math::Formula;
+use crate::media::{Media, PictureState};
+use crate::theme::{self, color};
 
-const LINE_HEIGHT: f32 = 1.55;
+pub const LINE_HEIGHT: f32 = 1.55;
 const HEADING_SCALE: [f32; 7] = [1., 1.6, 1.4, 1.25, 1.15, 1.1, 1.05];
 const TAB_WIDTH: f32 = 4.;
+/// Formulas look small next to a sans-serif font in the same size.
+const MATH_SCALE: f32 = 1.15;
+const CODE_SCALE: f32 = 0.92;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fonts {
@@ -23,35 +34,96 @@ pub struct Fonts {
     pub size: f32,
 }
 
+/// First line of a callout drawn as a box.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Title {
+    pub kind: CalloutKind,
+    /// Shown when the callout has no title of its own.
+    pub name: String,
+    pub folded: Option<bool>,
+}
+
+/// Everything besides the text that decides how a line looks. All sizes are
+/// in logical pixels.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Spec {
+    pub role: Role,
+    pub prefix: usize,
+    pub view: View,
+    pub left: u16,
+    pub right: u16,
+    pub above: u16,
+    pub below: u16,
+    /// Takes no space at all.
+    pub collapsed: bool,
+    pub title: Option<Title>,
+    /// Display formula drawn instead of the text or below it.
+    pub formula: Option<Rc<str>>,
+    pub formula_replaces: bool,
+    /// Language shown in place of a hidden opening fence.
+    pub label: Option<String>,
+    pub colors: LineColors,
+}
+
 pub enum Content {
     Text(Box<ShapedLine>),
+    /// Text that is not in the source, such as a bullet.
+    Label(Box<ShapedLine>),
     Tab,
+    Checkbox(bool),
+    Rule,
+    Image {
+        image: Arc<RenderImage>,
+        height: Pixels,
+    },
 }
 
 pub struct Fragment {
     pub source: Range<usize>,
     pub x: Pixels,
     pub width: Pixels,
+    /// Space needed above and below the baseline by images.
+    ascent: Pixels,
+    descent: Pixels,
+    pub background: Option<Hsla>,
     pub content: Content,
 }
 
 pub struct Row {
     pub source: Range<usize>,
     pub fragments: Vec<Fragment>,
+    /// From the top of the line.
+    pub top: Pixels,
+    pub height: Pixels,
+    /// From the top of the row.
+    pub baseline: Pixels,
+    /// Where an empty row starts.
+    left: Pixels,
+}
+
+/// Formula shown below the source while it is edited.
+pub struct Below {
+    pub image: Arc<RenderImage>,
+    pub x: Pixels,
+    pub top: Pixels,
+    pub width: Pixels,
+    pub height: Pixels,
 }
 
 pub struct LineLayout {
     pub rows: Vec<Row>,
-    pub row_height: Pixels,
-    /// From the top of a row.
-    pub baseline: Pixels,
+    pub height: Pixels,
+    /// Height of a row without images and its part above the baseline.
+    pub text_height: Pixels,
+    pub text_baseline: Pixels,
+    pub links: Vec<(Range<usize>, Target)>,
+    pub title: Option<Title>,
+    pub below: Option<Below>,
+    /// Waits for a picture, so it must not be cached.
+    pub pending: bool,
 }
 
 impl LineLayout {
-    pub fn height(&self) -> Pixels {
-        self.row_height * self.rows.len() as f32
-    }
-
     /// The row containing `offset`; a wrap position belongs to the next row.
     pub fn row_of(&self, offset: usize) -> usize {
         self.rows
@@ -61,21 +133,41 @@ impl LineLayout {
     }
 
     pub fn row_at(&self, y: Pixels) -> usize {
-        ((y / self.row_height).max(0.) as usize).min(self.rows.len() - 1)
+        self.rows
+            .iter()
+            .position(|row| y < row.top + row.height)
+            .unwrap_or(self.rows.len() - 1)
+    }
+
+    /// Top and height of the cursor in a row, from the top of the line.
+    pub fn cursor(&self, row: usize) -> (Pixels, Pixels) {
+        let row = &self.rows[row];
+        let top = row.top + row.baseline - self.text_baseline;
+        (top, self.text_height)
+    }
+}
+
+impl Fragment {
+    pub fn ascent(&self) -> Pixels {
+        self.ascent
     }
 }
 
 impl Row {
+    pub fn left(&self) -> Pixels {
+        self.left
+    }
+
     pub fn x_for_offset(&self, offset: usize) -> Pixels {
         let Some(fragment) = self.fragments.iter().rfind(|f| f.source.start <= offset) else {
-            return px(0.);
+            return self.fragments.first().map_or(self.left, |f| f.x);
         };
         match &fragment.content {
             Content::Text(line) => {
                 fragment.x + line.x_for_index((offset - fragment.source.start).min(line.len()))
             }
-            Content::Tab if offset == fragment.source.start => fragment.x,
-            Content::Tab => fragment.x + fragment.width,
+            _ if offset == fragment.source.start => fragment.x,
+            _ => fragment.x + fragment.width,
         }
     }
 
@@ -91,186 +183,609 @@ impl Row {
         let inside = x - fragment.x;
         match &fragment.content {
             Content::Text(line) => fragment.source.start + line.closest_index_for_x(inside),
-            Content::Tab if inside < fragment.width / 2. => fragment.source.start,
-            Content::Tab => fragment.source.end,
+            _ if inside < fragment.width / 2. => fragment.source.start,
+            _ => fragment.source.end,
         }
+    }
+
+    /// The fragment exactly at `x`.
+    pub fn fragment_at(&self, x: Pixels) -> Option<&Fragment> {
+        self.fragments
+            .iter()
+            .find(|f| f.x <= x && x < f.x + f.width)
     }
 }
 
-struct Shaper<'a> {
-    text: &'a str,
-    fonts: &'a Fonts,
-    size: Pixels,
-    marked: Option<Range<usize>>,
-    window: &'a Window,
+/// What a layout needs from its surroundings.
+pub struct Env<'a> {
+    pub fonts: &'a Fonts,
+    pub media: &'a Media,
+    /// The note, links are relative to it.
+    pub source: &'a Path,
+    /// `None` for a single row without wrapping.
+    pub width: Option<Pixels>,
+    pub window: &'a Window,
 }
 
-impl Shaper<'_> {
-    fn shape(&self, range: Range<usize>, style: &Style) -> ShapedLine {
-        let color = theme::syntax(style);
+struct Builder<'a> {
+    env: &'a Env<'a>,
+    text: &'a str,
+    spec: &'a Spec,
+    size: Pixels,
+    marked: Option<Range<usize>>,
+    space: Pixels,
+    /// Part of the default row above and below the baseline.
+    above: Pixels,
+    below: Pixels,
+    max: Pixels,
+    rows: Vec<Row>,
+    row: Row,
+    x: Pixels,
+    /// Start of the following rows.
+    indent: Pixels,
+    y: Pixels,
+    pending: bool,
+}
+
+pub fn lay_out(
+    text: &str,
+    projection: Projection,
+    spec: &Spec,
+    marked: Option<Range<usize>>,
+    env: &Env,
+) -> LineLayout {
+    let heading = projection.pieces.iter().map(|piece| piece.style.heading);
+    let size = px(env.fonts.size * HEADING_SCALE[heading.max().unwrap_or(0) as usize]);
+    let left = px(spec.left as f32);
+    let mut builder = Builder {
+        env,
+        text,
+        spec,
+        size,
+        marked,
+        space: px(0.),
+        above: px(0.),
+        below: px(0.),
+        max: env.width.map_or(Pixels::MAX, |w| w - px(spec.right as f32)),
+        rows: Vec::new(),
+        row: Row {
+            source: 0..text.len(),
+            fragments: Vec::new(),
+            top: px(0.),
+            height: px(0.),
+            baseline: px(0.),
+            left,
+        },
+        x: left,
+        indent: left,
+        y: px(spec.above as f32),
+        pending: false,
+    };
+    let strut = builder.shape_text("x", &Style::default(), None);
+    let height = builder.snap(size * LINE_HEIGHT);
+    builder.above = ((height - strut.ascent - strut.descent) / 2. + strut.ascent).round();
+    builder.below = height - builder.above;
+    builder.space = strut.width;
+
+    let fence = matches!(spec.role, Role::FenceOpen | Role::FenceClose);
+    let mut below = None;
+    if spec.collapsed {
+        builder.fixed_row(px(0.));
+        builder.y = px(0.);
+    } else if fence && spec.view.live && !spec.view.block_revealed {
+        builder.hidden_fence();
+    } else if let Some(latex) = spec.formula.as_ref().filter(|_| spec.formula_replaces) {
+        builder.display_formula(latex, &projection.pieces);
+    } else {
+        for piece in &projection.pieces {
+            if projection.hang == Some(piece.range.start) {
+                builder.hang();
+            }
+            builder.piece(piece);
+        }
+        builder.title_name();
+        builder.finish_row();
+        if let Some(latex) = &spec.formula {
+            below = builder.formula_below(latex);
+        }
+    }
+    if !spec.collapsed {
+        builder.y += px(spec.below as f32);
+    }
+    LineLayout {
+        height: builder.y,
+        text_height: height,
+        text_baseline: builder.above,
+        links: projection.links,
+        title: spec.title.clone().filter(|_| !spec.collapsed),
+        below,
+        pending: builder.pending,
+        rows: builder.rows,
+    }
+}
+
+impl Builder<'_> {
+    fn scale(&self) -> f32 {
+        self.env.window.scale_factor()
+    }
+
+    /// Rounds up to whole device pixels.
+    fn snap(&self, value: Pixels) -> Pixels {
+        let scale = self.scale();
+        px((f32::from(value) * scale).ceil() / scale)
+    }
+
+    fn shape_text(&self, text: &str, style: &Style, color: Option<Hsla>) -> ShapedLine {
+        let color = color.unwrap_or_else(|| self.color(style));
+        self.shape(text, &[(text.len(), color)], style, false)
+    }
+
+    fn color(&self, style: &Style) -> Hsla {
+        match &self.spec.title {
+            Some(title) if style.token == Token::Text => color(theme::callout(title.kind).0),
+            _ if self.spec.role == Role::Code => color(theme::TEXT),
+            _ => theme::syntax(style),
+        }
+    }
+
+    fn shape(
+        &self,
+        text: &str,
+        colors: &[(usize, Hsla)],
+        style: &Style,
+        marked: bool,
+    ) -> ShapedLine {
+        let fonts = self.env.fonts;
+        let is_code = matches!(
+            style.token,
+            Token::Code | Token::Math | Token::Frontmatter | Token::Html | Token::Table
+        );
+        let family = if is_code { &fonts.code } else { &fonts.text };
+        let size = if is_code {
+            self.size * CODE_SCALE
+        } else {
+            self.size
+        };
+        let font = Font {
+            weight: if style.bold || style.heading > 0 {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            },
+            style: if style.italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
+            ..font(family.clone())
+        };
+        let runs: Vec<_> = colors
+            .iter()
+            .map(|(len, color)| TextRun {
+                len: *len,
+                font: font.clone(),
+                color: *color,
+                background_color: None,
+                underline: marked.then_some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(*color),
+                    wavy: false,
+                }),
+                strikethrough: style.strike.then_some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: Some(*color),
+                }),
+            })
+            .collect();
+        self.env
+            .window
+            .text_system()
+            .shape_line(text.to_owned().into(), size, &runs, None)
+    }
+
+    /// Shapes a part of the source, in code with more colors.
+    fn shape_source(&self, range: Range<usize>, style: &Style, color: Option<Hsla>) -> ShapedLine {
+        let base = color.unwrap_or_else(|| self.color(style));
+        let mut colors = Vec::new();
+        let mut at = range.start;
+        if self.spec.role == Role::Code {
+            for (span, kind) in &self.spec.colors {
+                let start = (span.start + self.spec.prefix).clamp(at, range.end);
+                let end = (span.end + self.spec.prefix).clamp(start, range.end);
+                let whole = self.text.is_char_boundary(start) && self.text.is_char_boundary(end);
+                if start < end && whole {
+                    colors.push((start - at, base));
+                    colors.push((end - start, theme::code(*kind)));
+                    at = end;
+                }
+            }
+        }
+        colors.push((range.end - at, base));
+        colors.retain(|(len, _)| *len > 0);
         let marked = self
             .marked
             .as_ref()
             .is_some_and(|m| m.start < range.end && range.start < m.end);
-        let family = match style.token {
-            Token::Code | Token::Math | Token::Frontmatter | Token::Html => &self.fonts.code,
-            _ => &self.fonts.text,
-        };
-        let run = TextRun {
-            len: range.len(),
-            font: Font {
-                weight: if style.bold || style.heading > 0 {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::NORMAL
-                },
-                style: if style.italic {
-                    FontStyle::Italic
-                } else {
-                    FontStyle::Normal
-                },
-                ..font(family.clone())
-            },
-            color,
-            background_color: None,
-            underline: marked.then_some(UnderlineStyle {
-                thickness: px(1.),
-                color: Some(color),
-                wavy: false,
-            }),
-            strikethrough: style.strike.then_some(StrikethroughStyle {
-                thickness: px(1.),
-                color: Some(color),
-            }),
-        };
-        let text: SharedString = self.text[range].to_owned().into();
-        self.window
-            .text_system()
-            .shape_line(text, self.size, &[run], None)
+        self.shape(&self.text[range], &colors, style, marked)
     }
-}
 
-/// `width` is `None` for a single row without wrapping.
-pub fn lay_out(
-    text: &str,
-    spans: &[Span],
-    marked: Option<Range<usize>>,
-    width: Option<Pixels>,
-    fonts: &Fonts,
-    window: &Window,
-) -> LineLayout {
-    let heading = spans.iter().map(|span| span.style.heading).max();
-    let size = px(fonts.size * HEADING_SCALE[heading.unwrap_or(0) as usize]);
-    let shaper = Shaper {
-        text,
-        fonts,
-        size,
-        marked,
-        window,
-    };
-    let strut = {
-        let shaper = Shaper {
-            text: "x",
-            marked: None,
-            ..shaper
+    fn piece(&mut self, piece: &Piece) {
+        let source = piece.range.clone();
+        match &piece.kind {
+            Kind::Text => self.words(source, &piece.style, None),
+            Kind::Hidden => {}
+            Kind::Bullet => {
+                let line = self.shape_text("•", &piece.style, Some(color(theme::SUBTLE)));
+                let width = self.space * 2.;
+                self.replaced(source, width, Content::Label(Box::new(line)));
+            }
+            Kind::Checkbox(done) => {
+                let width = self.size * 1.5;
+                self.replaced(source, width, Content::Checkbox(*done));
+            }
+            Kind::Rule => {
+                let width = (self.max - self.x).max(px(1.));
+                self.replaced(source, width, Content::Rule);
+            }
+            Kind::Math { latex, display } => {
+                let latex = &self.text[latex.clone()];
+                match self.formula(latex, *display) {
+                    Some(formula) => {
+                        let alone = (self.row.fragments.is_empty() && self.rows.is_empty())
+                            && self.text[source.end..].trim().is_empty();
+                        if *display && alone {
+                            self.x += ((self.max - self.x - self.logical(formula.width)) / 2.)
+                                .max(px(0.));
+                        }
+                        self.image(source, &formula);
+                    }
+                    None => self.words(source, &piece.style, Some(color(theme::LOVE))),
+                }
+            }
+            Kind::Image { target, width } => self.picture(source, target.clone(), *width),
+        }
+    }
+
+    fn logical(&self, device: u32) -> Pixels {
+        px(device as f32 / self.scale())
+    }
+
+    /// Too wide formulas are made smaller.
+    fn formula(&self, latex: &str, display: bool) -> Option<Formula> {
+        let em = f32::from(self.size) * MATH_SCALE * self.scale();
+        let color = match &self.spec.title {
+            Some(_) => self.color(&Style::default()),
+            None => color(theme::TEXT),
         };
-        shaper.shape(0..1, &Style::default())
-    };
-    let row_height = (size * LINE_HEIGHT).round();
-    let baseline = ((row_height - strut.ascent - strut.descent) / 2. + strut.ascent).round();
+        let formula = self.env.media.formula(latex, em, display, color).ok()?;
+        let available = f32::from(self.max - self.indent) * self.scale();
+        let ratio = available / formula.width as f32;
+        if ratio >= 1. {
+            return Some(formula);
+        }
+        let em = em * (ratio * 0.98).max(0.4);
+        self.env.media.formula(latex, em, display, color).ok()
+    }
 
-    let mut rows = Vec::new();
-    let mut row = Row {
-        source: 0..text.len(),
-        fragments: Vec::new(),
-    };
-    let mut x = px(0.);
-    for span in spans {
-        for word in words(text, span.range.clone(), &shaper.marked) {
+    fn image(&mut self, source: Range<usize>, formula: &Formula) {
+        let (ascent, descent) = (self.logical(formula.ascent), self.logical(formula.descent));
+        let width = self.logical(formula.width);
+        let content = Content::Image {
+            image: formula.image.clone(),
+            height: ascent + descent,
+        };
+        self.place(
+            Fragment {
+                source,
+                x: px(0.),
+                width,
+                ascent,
+                descent,
+                background: None,
+                content,
+            },
+            width,
+        );
+    }
+
+    fn picture(&mut self, source: Range<usize>, target: Range<usize>, width: Option<u32>) {
+        let target = &self.text[target];
+        let kind = if self.text[source.clone()].starts_with("![[") {
+            LinkKind::Wiki
+        } else {
+            LinkKind::Markdown
+        };
+        let available = (self.max - self.indent).max(px(20.));
+        let wanted = width.map_or(available, |w| px(w as f32).min(available));
+        let device = (f32::from(wanted) * self.scale()).ceil() as u32;
+        let media = self.env.media;
+        let state = match media.resolve(target, kind, self.env.source) {
+            Some(path) => media.picture(&path, device),
+            None => PictureState::Failed("soubor nenalezen".into()),
+        };
+        let (label, label_color) = match state {
+            PictureState::Ready(picture) => {
+                let width = if width.is_some() {
+                    wanted
+                } else {
+                    px(picture.width).min(available)
+                };
+                let height = self.snap(width * (picture.height / picture.width));
+                let content = Content::Image {
+                    image: picture.image,
+                    height,
+                };
+                return self.place(
+                    Fragment {
+                        source,
+                        x: px(0.),
+                        width,
+                        ascent: height,
+                        descent: px(4.),
+                        background: None,
+                        content,
+                    },
+                    width,
+                );
+            }
+            PictureState::Loading => {
+                self.pending = true;
+                ("Načítám obrázek…".to_owned(), theme::MUTED)
+            }
+            PictureState::Failed(error) => (format!("Obrázek {target}: {error}"), theme::LOVE),
+        };
+        let line = self.shape_text(&label, &Style::default(), Some(color(label_color)));
+        self.replaced(source, line.width, Content::Label(Box::new(line)));
+    }
+
+    /// A fragment standing for the whole `source`.
+    fn replaced(&mut self, source: Range<usize>, width: Pixels, content: Content) {
+        self.place(
+            Fragment {
+                source,
+                x: px(0.),
+                width,
+                ascent: px(0.),
+                descent: px(0.),
+                background: None,
+                content,
+            },
+            width,
+        );
+    }
+
+    fn hang(&mut self) {
+        if self.rows.is_empty() && self.x < self.max / 2. {
+            self.indent = self.x;
+        }
+    }
+
+    fn words(&mut self, source: Range<usize>, style: &Style, color: Option<Hsla>) {
+        let background = if style.mark {
+            Some(theme::with_alpha(theme::GOLD, 0.25))
+        } else if style.token == Token::Code && self.spec.role == Role::Text {
+            Some(theme::color(theme::OVERLAY))
+        } else {
+            None
+        };
+        for word in words(self.text, source, &self.marked) {
             let mut rest = word;
             while !rest.is_empty() {
-                let is_tab = text[rest.clone()].starts_with('\t');
-                let (content, full, visible) = if is_tab {
-                    let tab = strut.width * TAB_WIDTH;
-                    let tab = tab - px(f32::from(x) % f32::from(tab));
-                    (Content::Tab, tab, px(0.))
-                } else {
-                    let line = shaper.shape(rest.clone(), &span.style);
-                    // Trailing spaces may hang over the edge.
-                    let trimmed = text[rest.clone()].trim_end().len();
-                    let visible = line.x_for_index(trimmed);
-                    let full = line.width;
-                    (Content::Text(Box::new(line)), full, visible)
+                if self.text[rest.clone()].starts_with('\t') {
+                    let tab = self.space * TAB_WIDTH;
+                    let inside = f32::from(self.x - px(self.spec.left as f32));
+                    let width = tab - px(inside % f32::from(tab));
+                    let fragment = Fragment {
+                        source: rest.clone(),
+                        x: px(0.),
+                        width,
+                        ascent: px(0.),
+                        descent: px(0.),
+                        background,
+                        content: Content::Tab,
+                    };
+                    self.place(fragment, px(0.));
+                    break;
+                }
+                let line = self.shape_source(rest.clone(), style, color);
+                // Trailing spaces may hang over the edge.
+                let visible = line.x_for_index(self.text[rest.clone()].trim_end().len());
+                let fragment = |source, line: ShapedLine| Fragment {
+                    source,
+                    x: px(0.),
+                    width: line.width,
+                    ascent: px(0.),
+                    descent: px(0.),
+                    background,
+                    content: Content::Text(Box::new(line)),
                 };
-                let max = width.unwrap_or(Pixels::MAX);
-                if x > px(0.) && x + visible > max {
-                    let keep = break_point(text, &row.fragments, rest.start);
-                    let mut moved = row.fragments.split_off(keep);
-                    let start = moved.first().map_or(rest.start, |f| f.source.start);
-                    let shift = moved.first().map_or(x, |f| f.x);
-                    for fragment in &mut moved {
-                        fragment.x -= shift;
+                // A word wider than a whole row is cut where it fits.
+                if visible > self.max - self.indent {
+                    if self.x > self.indent && self.can_break() {
+                        self.break_row(rest.start);
                     }
-                    x -= shift;
-                    row.source.end = start;
-                    let next = Row {
-                        source: start..text.len(),
-                        fragments: moved,
-                    };
-                    rows.push(std::mem::replace(&mut row, next));
-                    continue;
+                    let room = self.max - self.x;
+                    if let Some(cut) = cut_index(&line, room, &self.text[rest.clone()]) {
+                        let head = rest.start..rest.start + cut;
+                        let line = self.shape_source(head.clone(), style, color);
+                        self.push(fragment(head.clone(), line));
+                        self.break_row(head.end);
+                        rest.start = head.end;
+                        continue;
+                    }
                 }
-                // A word wider than the whole row is cut where it fits.
-                if let Content::Text(line) = &content
-                    && visible > max
-                    && let Some(cut) = cut_index(line, max, &text[rest.clone()])
-                {
-                    let head = rest.start..rest.start + cut;
-                    let line = shaper.shape(head.clone(), &span.style);
-                    row.fragments.push(Fragment {
-                        source: head.clone(),
-                        x,
-                        width: line.width,
-                        content: Content::Text(Box::new(line)),
-                    });
-                    row.source.end = head.end;
-                    let next = Row {
-                        source: head.end..text.len(),
-                        fragments: Vec::new(),
-                    };
-                    rows.push(std::mem::replace(&mut row, next));
-                    rest.start = head.end;
-                    continue;
-                }
-                row.fragments.push(Fragment {
-                    source: rest.clone(),
-                    x,
-                    width: full,
-                    content,
-                });
-                x += full;
+                self.place(fragment(rest.clone(), line), visible);
                 break;
             }
         }
     }
-    rows.push(row);
-    LineLayout {
-        rows,
-        row_height,
-        baseline,
-    }
-}
 
-/// How many fragments stay when the row is broken before `end`. Words made of
-/// several fragments, such as `**bold**`, move as a whole if possible.
-fn break_point(text: &str, fragments: &[Fragment], end: usize) -> usize {
-    let after_space = |at: usize| text[..at].ends_with([' ', '\t']);
-    if after_space(end) || text[end..].starts_with('\t') {
-        return fragments.len();
+    /// Whether the row may end after its last fragment.
+    fn can_break(&self) -> bool {
+        self.row
+            .fragments
+            .last()
+            .is_none_or(|last| self.text[last.source.clone()].ends_with([' ', '\t']))
     }
-    (1..fragments.len())
-        .rfind(|ix| after_space(fragments[*ix].source.start))
-        .unwrap_or(fragments.len())
+
+    /// Puts a fragment into the row or starts a new one with the whole word.
+    fn place(&mut self, fragment: Fragment, visible: Pixels) {
+        if self.x > self.indent && self.x + visible > self.max {
+            let keep = if self.can_break() || matches!(fragment.content, Content::Tab) {
+                self.row.fragments.len()
+            } else {
+                let fragments = &self.row.fragments;
+                (1..fragments.len())
+                    .rfind(|ix| self.text[fragments[ix - 1].source.clone()].ends_with([' ', '\t']))
+                    .unwrap_or(fragments.len())
+            };
+            let moved = self.row.fragments.split_off(keep);
+            let start = moved
+                .first()
+                .map_or(fragment.source.start, |f| f.source.start);
+            self.break_row(start);
+            for fragment in moved {
+                self.push(fragment);
+            }
+        }
+        self.push(fragment);
+    }
+
+    fn push(&mut self, mut fragment: Fragment) {
+        fragment.x = self.x;
+        self.x += fragment.width;
+        self.row.fragments.push(fragment);
+    }
+
+    fn break_row(&mut self, at: usize) {
+        self.row.source.end = at;
+        self.finish_row();
+        self.row.source = at..self.text.len();
+        self.x = self.indent;
+        self.row.left = self.indent;
+    }
+
+    fn finish_row(&mut self) {
+        let gap = px(3.);
+        let (mut above, mut below) = (self.above, self.below);
+        for fragment in &self.row.fragments {
+            if matches!(fragment.content, Content::Image { .. }) {
+                above = above.max(fragment.ascent + gap);
+                below = below.max(fragment.descent + gap);
+            }
+        }
+        let above = self.snap(above);
+        let height = above + self.snap(below);
+        self.push_row(height, above);
+    }
+
+    fn push_row(&mut self, height: Pixels, baseline: Pixels) {
+        let next = Row {
+            source: self.text.len()..self.text.len(),
+            fragments: Vec::new(),
+            top: px(0.),
+            height: px(0.),
+            baseline: px(0.),
+            left: self.indent,
+        };
+        let mut row = std::mem::replace(&mut self.row, next);
+        row.top = self.y;
+        row.height = height;
+        row.baseline = baseline;
+        self.y += height;
+        self.rows.push(row);
+    }
+
+    /// The only row, with a height that does not depend on text.
+    fn fixed_row(&mut self, height: Pixels) {
+        self.push_row(height, self.above.min(height));
+    }
+
+    fn hidden_fence(&mut self) {
+        let Some(label) = self.spec.label.as_ref().filter(|label| !label.is_empty()) else {
+            return self.fixed_row(px(8.));
+        };
+        let style = Style {
+            token: Token::Code,
+            ..Style::default()
+        };
+        self.size *= 0.85;
+        let line = self.shape_text(label, &style, Some(color(theme::MUTED)));
+        let width = line.width;
+        self.x = (self.max - width).max(self.x);
+        self.replaced(0..self.text.len(), width, Content::Label(Box::new(line)));
+        self.push_row(px(22.), px(16.));
+    }
+
+    fn display_formula(&mut self, latex: &str, pieces: &[Piece]) {
+        match self.formula(latex, true) {
+            Some(formula) => {
+                self.x += ((self.max - self.x - self.logical(formula.width)) / 2.).max(px(0.));
+                self.image(0..self.text.len(), &formula);
+                self.finish_row();
+            }
+            // Other lines are hidden, so the whole source has to be here.
+            None => {
+                let label = format!("$${}$$", latex.replace('\n', " "));
+                let style = Style {
+                    token: Token::Math,
+                    ..Style::default()
+                };
+                let mut line = self.shape_text(&label, &style, Some(color(theme::LOVE)));
+                let room = self.max - self.x;
+                if line.width > room
+                    && let Some(cut) = cut_index(&line, room - self.space * 2., &label)
+                {
+                    let label = format!("{}…", &label[..cut]);
+                    line = self.shape_text(&label, &style, Some(color(theme::LOVE)));
+                }
+                debug_assert!(!pieces.is_empty());
+                let width = line.width;
+                self.replaced(0..self.text.len(), width, Content::Label(Box::new(line)));
+                self.finish_row();
+            }
+        }
+    }
+
+    fn formula_below(&mut self, latex: &str) -> Option<Below> {
+        let formula = self.formula(latex, true)?;
+        let width = self.logical(formula.width);
+        let height = self.logical(formula.ascent + formula.descent);
+        let top = self.y + px(6.);
+        self.y = self.snap(top + height + px(6.));
+        Some(Below {
+            image: formula.image,
+            x: self.indent + ((self.max - self.indent - width) / 2.).max(px(0.)),
+            top,
+            width,
+            height,
+        })
+    }
+
+    /// Callouts without a title show the name of their type.
+    fn title_name(&mut self) {
+        let Some(title) = self.spec.title.clone() else {
+            return;
+        };
+        if !self.row.fragments.is_empty() || !self.rows.is_empty() {
+            return;
+        }
+        let mut letters = title.name.chars();
+        let name: String = letters
+            .next()
+            .into_iter()
+            .flat_map(char::to_uppercase)
+            .chain(letters)
+            .collect();
+        let style = Style {
+            bold: true,
+            ..Style::default()
+        };
+        let line = self.shape_text(&name, &style, None);
+        let width = line.width;
+        let end = self.text.len();
+        self.replaced(end..end, width, Content::Label(Box::new(line)));
+    }
 }
 
 /// The largest cut that fits, at least one character.

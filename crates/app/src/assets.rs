@@ -46,6 +46,20 @@ icons![
     "database",
     "brain",
     "list-checks",
+    "clipboard-list",
+    "info",
+    "circle-check",
+    "flame",
+    "check",
+    "circle-question-mark",
+    "triangle-alert",
+    "zap",
+    "bug",
+    "list",
+    "quote",
+    "link",
+    "plus",
+    "chevron-up",
 ];
 
 /// Icons offered for files and folders.
