@@ -105,3 +105,36 @@ proptest! {
         }
     }
 }
+
+/// Real files written by plugin 2.12.4.
+#[test]
+fn real_drawings_round_trip() {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/vault/_graphics/Excalidraw"
+    );
+    for (name, shapes, arrows) in [
+        ("Drawing 2026-11-17 11.26.14", ("rectangle", 3), 0),
+        ("Drawing 2025-01-05 15.56.31", ("ellipse", 7), 8),
+    ] {
+        let raw = std::fs::read_to_string(format!("{dir}/{name}.excalidraw.md")).unwrap();
+        let mut file = DrawingFile::parse(&raw).unwrap();
+        assert_eq!(file.encoding(), Encoding::CompressedJson);
+        assert!(file.to_text().unwrap() == raw, "{name}: untouched file");
+
+        let count = |file: &DrawingFile, kind: &str| {
+            let elements = file.scene["elements"].as_array().unwrap();
+            let live = elements.iter().filter(|e| e["isDeleted"] != json!(true));
+            live.filter(|e| e["type"] == kind).count()
+        };
+        assert_eq!(count(&file, shapes.0), shapes.1, "{name}");
+        assert_eq!(count(&file, "arrow"), arrows, "{name}");
+
+        let x = file.scene["elements"][0]["x"].clone();
+        file.scene["elements"][0]["x"] = json!(1234);
+        let mut reopened = DrawingFile::parse(&file.to_text().unwrap()).unwrap();
+        assert_eq!(reopened.scene, file.scene, "{name}");
+        reopened.scene["elements"][0]["x"] = x;
+        assert!(reopened.to_text().unwrap() == raw, "{name}: re-encoded");
+    }
+}

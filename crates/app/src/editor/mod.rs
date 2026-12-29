@@ -1,0 +1,1049 @@
+//! Text editor. The buffer always holds the raw source; drawing is only a
+//! projection of it.
+
+mod element;
+mod layout;
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+use std::time::Instant;
+
+use gpui::{
+    App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    KeyContext, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, ScrollEvent,
+    SharedString, UTF16Selection, Window, div, point, prelude::*, px, size,
+};
+use markdown::highlight::{self, LineState};
+use markdown::list::{self, Enter};
+use notes_core::buffer::{Buffer, EditKind, Selection};
+use unicode_segmentation::GraphemeCursor;
+
+use crate::keymap::*;
+use element::EditorElement;
+pub use layout::Fonts;
+use layout::LineLayout;
+
+/// Room for the scroll bar.
+const RIGHT_MARGIN: Pixels = px(20.);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorEvent {
+    Changed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reveal {
+    /// Scroll as little as possible.
+    Nearest,
+    Center,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LayoutKey {
+    text: String,
+    state: LineState,
+    first: bool,
+}
+
+/// First visible line and how much of it is scrolled away.
+#[derive(Debug, Clone, Copy, Default)]
+struct ScrollPosition {
+    line: usize,
+    offset: Pixels,
+}
+
+struct VisibleLine {
+    line: usize,
+    start: usize,
+    /// Relative to the top of the editor.
+    y: Pixels,
+    layout: Rc<LineLayout>,
+}
+
+pub struct Editor {
+    focus: FocusHandle,
+    buffer: Buffer,
+    selection: Selection,
+    /// Unfinished input of an IME or a dead key.
+    marked: Option<Range<usize>>,
+    /// Horizontal position kept while moving vertically.
+    goal_x: Option<Pixels>,
+    /// Whole words or lines selected by a double or triple click.
+    drag_origin: Option<(Range<usize>, usize)>,
+    dragging_scrollbar: bool,
+    matches: Vec<Range<usize>>,
+
+    multiline: bool,
+    placeholder: SharedString,
+    fonts: Fonts,
+
+    states: Vec<LineState>,
+    states_revision: Option<u64>,
+    scroll: ScrollPosition,
+    scroll_x: Pixels,
+    reveal: Option<Reveal>,
+    /// Time of the last input that has not been painted yet.
+    input_time: Option<Instant>,
+    bounds: Bounds<Pixels>,
+    visible: Vec<VisibleLine>,
+    /// Layouts used in this and the previous frame.
+    cache: HashMap<LayoutKey, Rc<LineLayout>>,
+    old_cache: HashMap<LayoutKey, Rc<LineLayout>>,
+    cache_width: Option<Pixels>,
+}
+
+impl EventEmitter<EditorEvent> for Editor {}
+
+impl Editor {
+    pub fn note(text: String, fonts: Fonts, cx: &mut Context<Self>) -> Self {
+        Self::new(text, true, "".into(), fonts, cx)
+    }
+
+    pub fn input(placeholder: &'static str, fonts: Fonts, cx: &mut Context<Self>) -> Self {
+        Self::new(String::new(), false, placeholder.into(), fonts, cx)
+    }
+
+    fn new(
+        text: String,
+        multiline: bool,
+        placeholder: SharedString,
+        fonts: Fonts,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            buffer: Buffer::new(text),
+            selection: Selection::default(),
+            marked: None,
+            goal_x: None,
+            drag_origin: None,
+            dragging_scrollbar: false,
+            matches: Vec::new(),
+            multiline,
+            placeholder,
+            fonts,
+            states: Vec::new(),
+            states_revision: None,
+            scroll: ScrollPosition::default(),
+            scroll_x: px(0.),
+            reveal: None,
+            input_time: None,
+            bounds: Bounds::default(),
+            visible: Vec::new(),
+            cache: HashMap::new(),
+            old_cache: HashMap::new(),
+            cache_width: None,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        self.buffer.text()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.buffer.revision()
+    }
+
+    /// Line and column for the status bar, both from 1.
+    pub fn position(&self) -> (usize, usize) {
+        let line = self.buffer.line_of(self.selection.head);
+        let start = self.buffer.line_range(line).start;
+        let column = self.buffer.text()[start..self.selection.head]
+            .chars()
+            .count();
+        (line + 1, column + 1)
+    }
+
+    /// Replaces the text of an input field and selects `selected` in it.
+    pub fn set_input(&mut self, text: &str, selected: Range<usize>, cx: &mut Context<Self>) {
+        self.buffer.replace_all(text, self.selection);
+        self.selection = Selection {
+            anchor: selected.start,
+            head: selected.end,
+        };
+        self.changed(cx);
+    }
+
+    /// Takes over content changed on disk, keeping the cursor in place.
+    pub fn reload(&mut self, text: &str, cx: &mut Context<Self>) {
+        let (range, inserted) = self.buffer.replace_all(text, self.selection);
+        let shift = |offset: usize| {
+            if offset <= range.start {
+                offset
+            } else if offset >= range.end {
+                offset - range.len() + inserted
+            } else {
+                range.start
+            }
+        };
+        self.selection = Selection {
+            anchor: shift(self.selection.anchor),
+            head: shift(self.selection.head),
+        };
+        self.marked = None;
+        self.matches.clear();
+        cx.notify();
+    }
+
+    /// Selects `range` (bytes within `line`), highlights it and scrolls to it.
+    pub fn show_match(&mut self, line: usize, range: Range<usize>, cx: &mut Context<Self>) {
+        let bounds = self
+            .buffer
+            .line_range(line.min(self.buffer.line_count() - 1));
+        let clamp = |offset: usize| {
+            let mut offset = (bounds.start + offset).min(bounds.end);
+            while !self.buffer.text().is_char_boundary(offset) {
+                offset -= 1;
+            }
+            offset
+        };
+        let range = clamp(range.start)..clamp(range.end);
+        self.selection = Selection {
+            anchor: range.start,
+            head: range.end,
+        };
+        self.matches = vec![range];
+        self.reveal = Some(Reveal::Center);
+        self.goal_x = None;
+        self.buffer.break_undo();
+        cx.notify();
+    }
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.goal_x = None;
+        self.matches.clear();
+        self.reveal = Some(Reveal::Nearest);
+        cx.emit(EditorEvent::Changed);
+        cx.notify();
+    }
+
+    fn replace(&mut self, range: Range<usize>, new: &str, kind: EditKind, cx: &mut Context<Self>) {
+        self.input_time.get_or_insert_with(Instant::now);
+        let revision = self.buffer.revision();
+        let end = self.buffer.edit(range, new, kind, self.selection);
+        self.selection = Selection::caret(end);
+        self.marked = None;
+        if self.buffer.revision() == revision {
+            self.reveal = Some(Reveal::Nearest);
+            return cx.notify();
+        }
+        self.changed(cx);
+    }
+
+    fn insert(&mut self, new: &str, kind: EditKind, cx: &mut Context<Self>) {
+        self.replace(self.selection.range(), new, kind, cx);
+    }
+
+    fn move_to(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
+        self.input_time.get_or_insert_with(Instant::now);
+        self.selection.head = offset;
+        if !extend {
+            self.selection.anchor = offset;
+        }
+        self.goal_x = None;
+        self.marked = None;
+        self.matches.clear();
+        self.reveal = Some(Reveal::Nearest);
+        self.buffer.break_undo();
+        cx.notify();
+    }
+
+    // Positions in the text.
+
+    fn previous(&self, offset: usize) -> usize {
+        GraphemeCursor::new(offset, self.text().len(), true)
+            .prev_boundary(self.text(), 0)
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+    }
+
+    fn next(&self, offset: usize) -> usize {
+        GraphemeCursor::new(offset, self.text().len(), true)
+            .next_boundary(self.text(), 0)
+            .ok()
+            .flatten()
+            .unwrap_or(self.text().len())
+    }
+
+    fn word_left(&self, offset: usize) -> usize {
+        let before = &self.text()[..offset];
+        let trimmed = before.trim_end();
+        let Some(last) = trimmed.chars().next_back() else {
+            return 0;
+        };
+        trimmed
+            .trim_end_matches(|c| char_class(c) == char_class(last))
+            .len()
+    }
+
+    fn word_right(&self, offset: usize) -> usize {
+        let after = &self.text()[offset..];
+        let trimmed = after.trim_start();
+        let Some(first) = trimmed.chars().next() else {
+            return self.text().len();
+        };
+        let rest = trimmed.trim_start_matches(|c| char_class(c) == char_class(first));
+        self.text().len() - rest.len()
+    }
+
+    fn word_at(&self, offset: usize) -> Range<usize> {
+        let line = self.buffer.line_range(self.buffer.line_of(offset));
+        let text = self.text();
+        let class = text[offset..line.end]
+            .chars()
+            .next()
+            .or(text[line.start..offset].chars().next_back())
+            .map(char_class);
+        let Some(class) = class else {
+            return offset..offset;
+        };
+        let same = |c: char| char_class(c) == class;
+        let start = line.start + text[line.start..offset].trim_end_matches(same).len();
+        let end = line.end - text[offset..line.end].trim_start_matches(same).len();
+        start..end
+    }
+
+    fn visual_line_edge(&mut self, end: bool, window: &Window) -> usize {
+        let line = self.buffer.line_of(self.selection.head);
+        let range = self.buffer.line_range(line);
+        let layout = self.line_layout(line, window);
+        let relative = self.selection.head.min(range.end) - range.start;
+        let row = &layout.rows[layout.row_of(relative)];
+        if !end {
+            // First non-blank character, then the very start.
+            let start = range.start + row.source.start;
+            let text = &self.text()[start..range.start + row.source.end];
+            let indent = text.len() - text.trim_start().len();
+            return if self.selection.head == start + indent {
+                start
+            } else {
+                start + indent
+            };
+        }
+        let end = range.start + row.source.end;
+        if end < range.end {
+            // The wrap position itself is already drawn on the next row.
+            self.previous(end)
+        } else {
+            end
+        }
+    }
+
+    /// Moves by visual rows and keeps the horizontal position.
+    fn move_vertically(
+        &mut self,
+        rows: isize,
+        extend: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut line = self.buffer.line_of(self.selection.head);
+        let start = self.buffer.line_range(line).start;
+        let mut layout = self.line_layout(line, window);
+        let mut row = layout.row_of(self.selection.head - start);
+        let x = self
+            .goal_x
+            .unwrap_or_else(|| layout.rows[row].x_for_offset(self.selection.head - start));
+        for _ in 0..rows.unsigned_abs() {
+            if rows < 0 {
+                if row > 0 {
+                    row -= 1;
+                } else if line > 0 {
+                    line -= 1;
+                    layout = self.line_layout(line, window);
+                    row = layout.rows.len() - 1;
+                } else {
+                    return self.move_to(0, extend, cx);
+                }
+            } else if row + 1 < layout.rows.len() {
+                row += 1;
+            } else if line + 1 < self.buffer.line_count() {
+                line += 1;
+                layout = self.line_layout(line, window);
+                row = 0;
+            } else {
+                return self.move_to(self.text().len(), extend, cx);
+            }
+        }
+        let offset = self.offset_in_row(line, &layout, row, x);
+        self.move_to(offset, extend, cx);
+        self.goal_x = Some(x);
+    }
+
+    fn offset_in_row(&self, line: usize, layout: &LineLayout, row: usize, x: Pixels) -> usize {
+        let start = self.buffer.line_range(line).start;
+        let row_layout = &layout.rows[row];
+        let offset = start + row_layout.offset_for_x(x);
+        if row + 1 < layout.rows.len() && offset == start + row_layout.source.end {
+            self.previous(offset)
+        } else {
+            offset
+        }
+    }
+
+    fn page_rows(&self) -> isize {
+        let row = px(self.fonts.size * 1.55);
+        ((self.bounds.size.height / row) as isize - 2).max(1)
+    }
+
+    fn offset_at(&self, position: Point<Pixels>) -> Option<usize> {
+        let local = position - self.bounds.origin;
+        let line = self
+            .visible
+            .iter()
+            .find(|line| local.y < line.y + line.layout.height())
+            .or(self.visible.last())?;
+        let row = line.layout.row_at(local.y - line.y);
+        Some(self.offset_in_row(line.line, &line.layout, row, local.x + self.scroll_x))
+    }
+
+    // Layout and scrolling.
+
+    fn update_states(&mut self) {
+        if self.states_revision == Some(self.buffer.revision()) {
+            return;
+        }
+        self.states_revision = Some(self.buffer.revision());
+        self.states = if self.multiline {
+            let lines = (0..self.buffer.line_count()).map(|line| self.buffer.line(line));
+            highlight::line_states(lines)
+        } else {
+            vec![LineState::Normal]
+        };
+    }
+
+    fn line_layout(&mut self, line: usize, window: &Window) -> Rc<LineLayout> {
+        self.update_states();
+        let range = self.buffer.line_range(line);
+        let text = &self.buffer.text()[range.clone()];
+        let marked = self
+            .marked
+            .as_ref()
+            .filter(|m| m.start >= range.start && m.end <= range.end)
+            .map(|m| m.start - range.start..m.end - range.start);
+        let key = LayoutKey {
+            text: text.to_owned(),
+            state: self.states[line],
+            first: line == 0,
+        };
+        if marked.is_none() {
+            if let Some(layout) = self.cache.get(&key) {
+                return layout.clone();
+            }
+            if let Some(layout) = self.old_cache.remove(&key) {
+                self.cache.insert(key, layout.clone());
+                return layout;
+            }
+        }
+        let spans = if self.multiline {
+            highlight::highlight(text, key.state, key.first)
+        } else {
+            vec![highlight::Span {
+                range: 0..text.len(),
+                style: Default::default(),
+            }]
+        };
+        let width = self
+            .multiline
+            .then_some((self.bounds.size.width - RIGHT_MARGIN).max(px(40.)));
+        let cacheable = marked.is_none();
+        let layout = layout::lay_out(text, &spans, marked, width, &self.fonts, window);
+        let layout = Rc::new(layout);
+        if cacheable {
+            self.cache.insert(key, layout.clone());
+        }
+        layout
+    }
+
+    /// Called once per frame: fixes the scroll position and lays out what is visible.
+    fn prepare(&mut self, bounds: Bounds<Pixels>, window: &Window) {
+        self.bounds = bounds;
+        self.old_cache = std::mem::take(&mut self.cache);
+        if self.cache_width != Some(bounds.size.width) {
+            self.cache_width = Some(bounds.size.width);
+            self.old_cache.clear();
+        }
+        if !self.multiline {
+            return self.prepare_input(window);
+        }
+        self.scroll.line = self.scroll.line.min(self.buffer.line_count() - 1);
+        if let Some(reveal) = self.reveal.take() {
+            self.reveal_cursor(reveal, window);
+        }
+        self.normalize_scroll(window);
+
+        self.visible.clear();
+        let mut y = -self.scroll.offset;
+        for line in self.scroll.line..self.buffer.line_count() {
+            if y >= bounds.size.height {
+                break;
+            }
+            let layout = self.line_layout(line, window);
+            let height = layout.height();
+            self.visible.push(VisibleLine {
+                line,
+                start: self.buffer.line_range(line).start,
+                y,
+                layout,
+            });
+            y += height;
+        }
+    }
+
+    fn prepare_input(&mut self, window: &Window) {
+        let layout = self.line_layout(0, window);
+        let x = layout.rows[0].x_for_offset(self.selection.head);
+        let width = self.bounds.size.width - px(2.);
+        self.scroll_x = self.scroll_x.min(x).max(x - width).max(px(0.));
+        self.visible = vec![VisibleLine {
+            line: 0,
+            start: 0,
+            y: px(0.),
+            layout,
+        }];
+    }
+
+    fn normalize_scroll(&mut self, window: &Window) {
+        while self.scroll.offset < px(0.) && self.scroll.line > 0 {
+            self.scroll.line -= 1;
+            let height = self.line_layout(self.scroll.line, window).height();
+            self.scroll.offset += height;
+        }
+        self.scroll.offset = self.scroll.offset.max(px(0.));
+        loop {
+            let layout = self.line_layout(self.scroll.line, window);
+            if self.scroll.offset < layout.height() {
+                break;
+            }
+            if self.scroll.line + 1 == self.buffer.line_count() {
+                // The last row always stays visible.
+                self.scroll.offset = layout.height() - layout.row_height;
+                break;
+            }
+            self.scroll.offset -= layout.height();
+            self.scroll.line += 1;
+        }
+    }
+
+    fn reveal_cursor(&mut self, reveal: Reveal, window: &Window) {
+        let line = self.buffer.line_of(self.selection.head);
+        let layout = self.line_layout(line, window);
+        let start = self.buffer.line_range(line).start;
+        let row = layout.row_of(self.selection.head.saturating_sub(start));
+        let top = layout.row_height * row as f32;
+        let viewport = self.bounds.size.height;
+        let space_above = match reveal {
+            Reveal::Center => (viewport - layout.row_height) / 2.,
+            Reveal::Nearest => {
+                if (line, top) < (self.scroll.line, self.scroll.offset) {
+                    self.scroll = ScrollPosition { line, offset: top };
+                    return;
+                }
+                let mut y = top - self.scroll.offset;
+                for above in self.scroll.line..line {
+                    if y > viewport {
+                        break;
+                    }
+                    y += self.line_layout(above, window).height();
+                }
+                if y + layout.row_height <= viewport {
+                    return;
+                }
+                viewport - layout.row_height
+            }
+        };
+        self.scroll = ScrollPosition {
+            line,
+            offset: top - space_above.max(px(0.)),
+        };
+    }
+
+    fn scroll_by(&mut self, delta: Pixels, cx: &mut Context<Self>) {
+        self.scroll.offset += delta;
+        cx.notify();
+    }
+
+    fn drag_scrollbar(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let fraction = (y - self.bounds.top()) / self.bounds.size.height;
+        let line = (fraction.clamp(0., 1.) * self.buffer.line_count() as f32) as usize;
+        self.scroll = ScrollPosition {
+            line: line.min(self.buffer.line_count() - 1),
+            offset: px(0.),
+        };
+        cx.notify();
+    }
+
+    // Mouse.
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.clone().focus(window, cx);
+        let Some(offset) = self.offset_at(event.position) else {
+            return;
+        };
+        if event.button == MouseButton::Middle {
+            if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
+                self.move_to(offset, false, cx);
+                self.insert_text(&text, cx);
+            }
+            return;
+        }
+        let range = match event.click_count {
+            2 => self.word_at(offset),
+            3.. => {
+                let line = self.buffer.line_of(offset);
+                let end = if line + 1 < self.buffer.line_count() {
+                    self.buffer.line_range(line + 1).start
+                } else {
+                    self.text().len()
+                };
+                self.buffer.line_range(line).start..end
+            }
+            _ => offset..offset,
+        };
+        if event.modifiers.shift && event.click_count == 1 {
+            let anchor = self.selection.anchor;
+            self.drag_origin = Some((anchor..anchor, 1));
+            return self.move_to(offset, true, cx);
+        }
+        self.drag_origin = Some((range.clone(), event.click_count));
+        self.move_to(range.start, false, cx);
+        self.move_to(range.end, true, cx);
+        // The clicked place is visible already.
+        self.reveal = None;
+    }
+
+    fn mouse_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((origin, clicks)) = self.drag_origin.clone() else {
+            return;
+        };
+        let Some(offset) = self.offset_at(event.position) else {
+            return;
+        };
+        let target = match clicks {
+            2 => self.word_at(offset),
+            3.. => self.buffer.line_range(self.buffer.line_of(offset)),
+            _ => offset..offset,
+        };
+        let selection = if target.start < origin.start {
+            Selection {
+                anchor: origin.end,
+                head: target.start,
+            }
+        } else {
+            Selection {
+                anchor: origin.start,
+                head: target.end.max(origin.end),
+            }
+        };
+        if selection != self.selection {
+            self.selection = selection;
+            self.matches.clear();
+            cx.notify();
+        }
+        let above = self.bounds.top() - event.position.y;
+        let below = event.position.y - self.bounds.bottom();
+        if self.multiline && (above > px(0.) || below > px(0.)) {
+            self.scroll_by(if above > px(0.) { -above } else { below }, cx);
+        }
+    }
+
+    fn mouse_up(&mut self, cx: &mut Context<Self>) {
+        if self.drag_origin.take().is_some() && !self.selection.is_empty() {
+            let text = self.text()[self.selection.range()].to_owned();
+            cx.write_to_primary(ClipboardItem::new_string(text));
+        }
+    }
+
+    // Editing.
+
+    fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.multiline {
+            self.insert(text, EditKind::Other, cx);
+        } else {
+            let line = text.lines().collect::<Vec<_>>().join(" ");
+            self.insert(&line, EditKind::Other, cx);
+        }
+    }
+
+    fn delete_to(&mut self, target: usize, cx: &mut Context<Self>) {
+        let head = self.selection.head;
+        let range = if self.selection.is_empty() {
+            head.min(target)..head.max(target)
+        } else {
+            self.selection.range()
+        };
+        self.replace(range, "", EditKind::Deleting, cx);
+    }
+
+    fn new_line(&mut self, cx: &mut Context<Self>) {
+        let line = self.buffer.line_of(self.selection.range().start);
+        let range = self.buffer.line_range(line);
+        self.update_states();
+        let column = self.selection.range().start.min(range.end) - range.start;
+        let text = self.buffer.line(line);
+        let action = match self.states[line] {
+            LineState::Normal => list::on_enter(text),
+            _ => Enter::Continue(leading_space(text).to_owned()),
+        };
+        match action {
+            Enter::Finish if self.selection.is_empty() && column == text.len() => {
+                self.replace(range, "", EditKind::Other, cx)
+            }
+            Enter::Finish => self.insert("\n", EditKind::Other, cx),
+            // Before the marker there is nothing to continue.
+            Enter::Continue(prefix) if column < prefix.len().min(text.len()) => {
+                self.insert("\n", EditKind::Other, cx)
+            }
+            Enter::Continue(prefix) => self.insert(&format!("\n{prefix}"), EditKind::Other, cx),
+        }
+    }
+
+    /// Indents list items and selected lines; elsewhere inserts a tab.
+    fn indent(&mut self, outdent: bool, cx: &mut Context<Self>) {
+        let selected = self.selection.range();
+        let first = self.buffer.line_of(selected.start);
+        let mut last = self.buffer.line_of(selected.end);
+        if last > first && self.buffer.line_range(last).start == selected.end {
+            last -= 1;
+        }
+        let is_list = list::marker_len(self.buffer.line(first)).is_some();
+        if !outdent && first == last && !is_list {
+            return self.insert("\t", EditKind::Other, cx);
+        }
+        let start = self.buffer.line_range(first).start;
+        let end = self.buffer.line_range(last).end;
+        let mut new = String::new();
+        let (mut anchor, mut head) = (self.selection.anchor, self.selection.head);
+        for line in first..=last {
+            let range = self.buffer.line_range(line);
+            let text = self.buffer.line(line);
+            let removed = if !outdent {
+                0
+            } else if text.starts_with('\t') {
+                1
+            } else {
+                text.bytes().take(4).take_while(|b| *b == b' ').count()
+            };
+            let added = usize::from(!outdent && !text.is_empty());
+            for (old, new) in [
+                (self.selection.anchor, &mut anchor),
+                (self.selection.head, &mut head),
+            ] {
+                if old >= range.start {
+                    *new = *new + added - removed.min(old - range.start);
+                }
+            }
+            if added > 0 {
+                new.push('\t');
+            }
+            new.push_str(&text[removed..]);
+            if line < last {
+                new.push('\n');
+            }
+        }
+        self.replace(start..end, &new, EditKind::Other, cx);
+        self.selection = Selection { anchor, head };
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        let text = self.text()[self.selection.range()].to_owned();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    fn history(&mut self, selection: Option<Selection>, cx: &mut Context<Self>) {
+        if let Some(selection) = selection {
+            self.selection = selection;
+            self.marked = None;
+            self.changed(cx);
+        }
+    }
+
+    // Offsets for input methods are in UTF-16.
+
+    fn to_utf16(&self, offset: usize) -> usize {
+        self.text()[..offset].encode_utf16().count()
+    }
+
+    fn offset_from_utf16(&self, offset: usize) -> usize {
+        let mut units = 0;
+        for (ix, c) in self.text().char_indices() {
+            if units >= offset {
+                return ix;
+            }
+            units += c.len_utf16();
+        }
+        self.text().len()
+    }
+
+    fn input_range(&self, range: Option<Range<usize>>) -> Range<usize> {
+        range
+            .map(|r| self.offset_from_utf16(r.start)..self.offset_from_utf16(r.end))
+            .or(self.marked.clone())
+            .unwrap_or(self.selection.range())
+    }
+}
+
+fn leading_space(text: &str) -> &str {
+    &text[..text.len() - text.trim_start_matches([' ', '\t']).len()]
+}
+
+fn char_class(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+impl EntityInputHandler for Editor {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = self.offset_from_utf16(range.start)..self.offset_from_utf16(range.end);
+        adjusted.replace(self.to_utf16(range.start)..self.to_utf16(range.end));
+        Some(self.text()[range].to_owned())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let range = self.selection.range();
+        Some(UTF16Selection {
+            range: self.to_utf16(range.start)..self.to_utf16(range.end),
+            reversed: self.selection.head < self.selection.anchor,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let marked = self.marked.as_ref()?;
+        Some(self.to_utf16(marked.start)..self.to_utf16(marked.end))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.multiline && text.contains('\n') {
+            return;
+        }
+        let range = self.input_range(range);
+        self.replace(range, text, EditKind::Typing, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = self.input_range(range);
+        let start = range.start;
+        self.replace(range, text, EditKind::Typing, cx);
+        if text.is_empty() {
+            return;
+        }
+        self.marked = Some(start..start + text.len());
+        if let Some(selected) = selected {
+            let base = self.to_utf16(start);
+            let at = self.offset_from_utf16(base + selected.end);
+            self.selection = Selection::caret(at.min(start + text.len()));
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let offset = self.offset_from_utf16(range.start);
+        let line = self.visible.iter().rfind(|line| line.start <= offset)?;
+        let relative = offset - line.start;
+        let row = line.layout.row_of(relative);
+        let x = line.layout.rows[row].x_for_offset(relative) - self.scroll_x;
+        let y = line.y + line.layout.row_height * row as f32;
+        Some(Bounds::new(
+            bounds.origin + point(x, y),
+            size(px(1.), line.layout.row_height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        position: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.offset_at(position).map(|offset| self.to_utf16(offset))
+    }
+}
+
+impl Focusable for Editor {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+/// Registers movement actions as pairs: plain and extending the selection.
+macro_rules! movements {
+    ($div:expr, $cx:expr, $(($move:ident, $select:ident, $target:expr)),* $(,)?) => {
+        $div$(
+            .on_action($cx.listener(|this: &mut Editor, _: &$move, window, cx| {
+                let target: fn(&mut Editor, bool, &mut Window) -> usize = $target;
+                let offset = target(this, false, window);
+                this.move_to(offset, false, cx)
+            }))
+            .on_action($cx.listener(|this: &mut Editor, _: &$select, window, cx| {
+                let target: fn(&mut Editor, bool, &mut Window) -> usize = $target;
+                let offset = target(this, true, window);
+                this.move_to(offset, true, cx)
+            }))
+        )*
+    };
+}
+
+macro_rules! vertical {
+    ($div:expr, $cx:expr, $(($move:ident, $select:ident, $rows:expr)),* $(,)?) => {
+        $div$(
+            .on_action($cx.listener(|this: &mut Editor, _: &$move, window, cx| {
+                let rows: fn(&Editor) -> isize = $rows;
+                this.move_vertically(rows(this), false, window, cx)
+            }))
+            .on_action($cx.listener(|this: &mut Editor, _: &$select, window, cx| {
+                let rows: fn(&Editor) -> isize = $rows;
+                this.move_vertically(rows(this), true, window, cx)
+            }))
+        )*
+    };
+}
+
+impl Render for Editor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut context = KeyContext::default();
+        context.add("Editor");
+        if self.multiline {
+            context.add("multiline");
+        }
+        let element = div().key_context(context).track_focus(&self.focus);
+        let element = movements!(
+            element,
+            cx,
+            (Left, SelectLeft, |this, extend, _| {
+                if extend || this.selection.is_empty() {
+                    this.previous(this.selection.head)
+                } else {
+                    this.selection.range().start
+                }
+            }),
+            (Right, SelectRight, |this, extend, _| {
+                if extend || this.selection.is_empty() {
+                    this.next(this.selection.head)
+                } else {
+                    this.selection.range().end
+                }
+            }),
+            (WordLeft, SelectWordLeft, |this, _, _| {
+                this.word_left(this.selection.head)
+            }),
+            (WordRight, SelectWordRight, |this, _, _| {
+                this.word_right(this.selection.head)
+            }),
+            (LineStart, SelectLineStart, |this, _, window| {
+                this.visual_line_edge(false, window)
+            }),
+            (LineEnd, SelectLineEnd, |this, _, window| {
+                this.visual_line_edge(true, window)
+            }),
+            (DocumentStart, SelectDocumentStart, |_, _, _| 0),
+            (DocumentEnd, SelectDocumentEnd, |this, _, _| this
+                .text()
+                .len()),
+        );
+        let element = vertical!(
+            element,
+            cx,
+            (Up, SelectUp, |_| -1),
+            (Down, SelectDown, |_| 1),
+            (PageUp, SelectPageUp, |this| -this.page_rows()),
+            (PageDown, SelectPageDown, |this| this.page_rows()),
+        );
+        element
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                this.move_to(0, false, cx);
+                this.move_to(this.text().len(), true, cx);
+                this.reveal = None;
+            }))
+            .on_action(cx.listener(|this, _: &Backspace, _, cx| {
+                this.delete_to(this.previous(this.selection.head), cx)
+            }))
+            .on_action(cx.listener(|this, _: &Delete, _, cx| {
+                this.delete_to(this.next(this.selection.head), cx)
+            }))
+            .on_action(cx.listener(|this, _: &DeleteWordLeft, _, cx| {
+                this.delete_to(this.word_left(this.selection.head), cx)
+            }))
+            .on_action(cx.listener(|this, _: &DeleteWordRight, _, cx| {
+                this.delete_to(this.word_right(this.selection.head), cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewLine, _, cx| this.new_line(cx)))
+            .on_action(cx.listener(|this, _: &Indent, _, cx| this.indent(false, cx)))
+            .on_action(cx.listener(|this, _: &Outdent, _, cx| this.indent(true, cx)))
+            .on_action(cx.listener(|this, _: &Undo, _, cx| {
+                let selection = this.buffer.undo();
+                this.history(selection, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Redo, _, cx| {
+                let selection = this.buffer.redo();
+                this.history(selection, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Copy, _, cx| {
+                this.copy(cx);
+            }))
+            .on_action(cx.listener(|this, _: &Cut, _, cx| {
+                if this.copy(cx) {
+                    this.insert("", EditKind::Other, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Paste, _, cx| {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    this.insert_text(&text, cx)
+                }
+            }))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                if this.multiline {
+                    let line = px(this.fonts.size * 1.55 * 3.);
+                    this.scroll_by(-event.delta.pixel_delta(line).y, cx)
+                }
+            }))
+            .cursor_text()
+            .w_full()
+            .when(self.multiline, |div| div.h_full())
+            .child(EditorElement(cx.entity()))
+    }
+}

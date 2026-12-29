@@ -28,7 +28,7 @@
 - `lz-str` 0.2.1 občas zapíše o jedno `=` víc než JavaScriptová knihovna. Zarovnání proto počítáme sami.
 - `synthetic-states.*` jsou syntetické kresby vygenerované původní knihovnou `lz-string` 1.5.0, ne skutečné soubory pluginu.
 
-### Základ editoru (doporučení, čeká na schválení)
+### Základ editoru (schváleno)
 
 **Vlastní editor nad primitivy GPUI**, `zorite-editor` jen jako zdroj inspirace nebo jednotlivých částí.
 
@@ -39,3 +39,35 @@
 - při načtení přepisuje některé zápisy `$$` a uloží je při první úpravě, což porušuje kapitolu 2,
 - vstup kurzoru do vzorce předává strukturnímu editoru, kdežto spec chce zdroj s doplňováním,
 - undo ukládá kopie celého textu.
+
+## Fáze 1
+
+### Struktura
+
+- Složka `crates/core` obsahuje balíček `notes-core`, protože `core` by zastínil standardní knihovnu.
+- Bez `gpui-kit`: textová pole jsou stejný editor v jednořádkovém režimu, zbytek je pár jednoduchých prvků.
+
+### Ukládání
+
+- Aplikace si pamatuje otisk posledního známého obsahu souboru. Těsně před zápisem ho porovná s diskem,
+  takže cizí změnu nepřepíše, ani když sledování disku něco propásne. Mezi kontrolou a přejmenováním zbývá
+  okamžik, který na běžném souborovém systému zavřít nejde.
+- Soubor, který není v UTF-8, se neotevře (jinak by ho uložení poškodilo). Konce řádků CRLF se zachovávají.
+- Vnější smazání otevřené poznámky ukáže stejný pruh jako konflikt: „Zavřít“ / „Uložit znovu“.
+- Přejmenování a koš nejdřív uloží otevřené poznámky. S nevyřešeným konfliktem se odmítnou.
+- Tažení ve stromu bez dotčených odkazů proběhne hned. Jinak se zobrazí počet souborů a čeká se na potvrzení.
+- Opravený odkaz dostane nejkratší jednoznačný tvar, stejně jako v Obsidianu.
+
+### Rozhraní
+
+- V této fázi se otevírají jen poznámky. Kresby, `.base` a ostatní soubory jsou ve stromu vidět, ale neotevřou se.
+- Pod 640 px šířky se postranní panel skryje a otevírá se přes poznámku.
+- Kurzor nebliká, aby okno v klidu nic nepřekreslovalo.
+- Hledání skončí po 5 000 řádcích a oznámí to.
+- Panely a rozměry se zatím nedají nastavit; konfigurace umí `vault`, písma, `autosave_ms` a `[keys]`.
+- Složka s poznámkami se zadává argumentem nebo v konfiguraci, jinak se otevře naposledy použitá.
+
+### Známé omezení gpui 0.3.0
+
+- Když compositor pošle modifikátory dřív než mapu kláves, `gpui` zpanikaří. Nastalo to jen v testu, kde byly
+  pouze virtuální klávesnice.

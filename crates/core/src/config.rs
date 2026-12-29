@@ -1,0 +1,115 @@
+//! `~/.config/notes/config.toml` and the disposable session state.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+pub const APP_NAME: &str = "notes";
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Folder to open at start (the work root).
+    pub vault: Option<PathBuf>,
+    pub font_family: String,
+    pub code_font_family: String,
+    pub font_size: f32,
+    pub autosave_ms: u64,
+    /// Action name -> keystroke, e.g. `quick_open = "ctrl-o"`.
+    pub keys: BTreeMap<String, String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            vault: None,
+            font_family: "DejaVu Sans".into(),
+            code_font_family: "DejaVu Sans Mono".into(),
+            font_size: 16.,
+            autosave_ms: 1000,
+            keys: BTreeMap::new(),
+        }
+    }
+}
+
+impl Config {
+    /// A broken file is reported and replaced by defaults, never overwritten.
+    pub fn load() -> (Self, Option<String>) {
+        let Some(path) = dir("XDG_CONFIG_HOME", ".config").map(|dir| dir.join("config.toml"))
+        else {
+            return Default::default();
+        };
+        match fs::read_to_string(&path) {
+            Ok(text) => match toml::from_str(&text) {
+                Ok(config) => (config, None),
+                Err(error) => (
+                    Self::default(),
+                    Some(format!("{}: {error}", path.display())),
+                ),
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => Default::default(),
+            Err(error) => (
+                Self::default(),
+                Some(format!("{}: {error}", path.display())),
+            ),
+        }
+    }
+}
+
+/// Open tabs and similar; safe to delete.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    pub vault: Option<PathBuf>,
+    pub tabs: Vec<PathBuf>,
+    pub active: Option<PathBuf>,
+    pub expanded: Vec<PathBuf>,
+}
+
+impl Session {
+    pub fn load() -> Self {
+        session_path()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = session_path().ok_or("chybí domovská složka")?;
+        let text = toml::to_string(self).map_err(|error| error.to_string())?;
+        path.parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| crate::disk::write_atomic(&path, text.as_bytes()))
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn session_path() -> Option<PathBuf> {
+    Some(dir("XDG_CACHE_HOME", ".cache")?.join("session.toml"))
+}
+
+fn dir(variable: &str, fallback: &str) -> Option<PathBuf> {
+    env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(fallback)))
+        .map(|base| base.join(APP_NAME))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_config_uses_defaults_and_typos_are_reported() {
+        let config: Config = toml::from_str("font_size = 18\n[keys]\nsave = \"ctrl-s\"").unwrap();
+        assert_eq!(config.font_size, 18.);
+        assert_eq!(config.autosave_ms, 1000);
+        assert_eq!(config.keys["save"], "ctrl-s");
+        assert!(toml::from_str::<Config>("fontsize = 18").is_err());
+    }
+}

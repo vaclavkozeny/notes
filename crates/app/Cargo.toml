@@ -1,0 +1,15 @@
+[package]
+name = "notes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Native markdown notes"
+
+[dependencies]
+notes-core = { path = "../core" }
+markdown = { path = "../markdown" }
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland"] }
+futures = "0.3"
+unicode-segmentation = "1"

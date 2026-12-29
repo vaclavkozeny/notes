@@ -1,0 +1,1380 @@
+//! Main window: sidebar, tabs, saving and file operations.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::StreamExt;
+use futures::channel::mpsc;
+use gpui::{
+    App, ClickEvent, Context, Entity, EntityId, FocusHandle, Focusable, MouseButton, Render,
+    SharedString, Subscription, Window, div, prelude::*, px,
+};
+use notes_core::config::{APP_NAME, Config, Session};
+use notes_core::disk::{self, Fingerprint, SaveError};
+use notes_core::links::{self, RenamePlan};
+use notes_core::vault::{self, FileKind, Vault, file_kind};
+use notes_core::watch::{self, Change, Watcher};
+
+use crate::document::{self, Conflict, DiskChange, DiskState, Document};
+use crate::editor::{Editor, EditorEvent, Fonts};
+use crate::keymap::*;
+use crate::palette::{Palette, PaletteEvent};
+use crate::search_panel::{SearchEvent, SearchPanel};
+use crate::theme::{self, color};
+use crate::timing;
+use crate::tree::{Tree, TreeEvent};
+use crate::ui;
+
+/// Below this width the sidebar covers the note instead of squeezing it.
+const NARROW: f32 = 640.;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sidebar {
+    Files,
+    Search,
+}
+
+enum Prompt {
+    NewNote { dir: PathBuf },
+    NewFolder { dir: PathBuf },
+    Rename { path: PathBuf },
+}
+
+enum Modal {
+    Palette(Entity<Palette>, #[allow(dead_code)] Subscription),
+    Prompt {
+        prompt: Prompt,
+        input: Entity<Editor>,
+        error: Option<SharedString>,
+    },
+    ConfirmTrash(PathBuf),
+    ConfirmRename(RenamePlan),
+    /// Closing would lose changes that collide with the file on disk.
+    ConfirmDiscard(Option<EntityId>),
+}
+
+pub struct Workspace {
+    vault: Arc<Vault>,
+    config: Config,
+    fonts: Fonts,
+    files: Vec<PathBuf>,
+    documents: Vec<Document>,
+    active: Option<usize>,
+    /// Most recently used first.
+    recent: Vec<PathBuf>,
+    tree: Entity<Tree>,
+    search: Entity<SearchPanel>,
+    sidebar: Sidebar,
+    sidebar_visible: bool,
+    narrow: bool,
+    modal: Option<Modal>,
+    message: Option<SharedString>,
+    /// Focused when there is no open note.
+    focus: FocusHandle,
+    /// Focused while a dialog without an input is open.
+    modal_focus: FocusHandle,
+    _watcher: Option<Watcher>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Workspace {
+    pub fn new(
+        vault: Vault,
+        config: Config,
+        session: Session,
+        problems: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let vault = Arc::new(vault);
+        let root = vault.work_root.clone();
+        let fonts = Fonts {
+            text: config.font_family.clone().into(),
+            code: config.code_font_family.clone().into(),
+            size: config.font_size,
+        };
+        let small = Fonts {
+            size: 14.,
+            ..fonts.clone()
+        };
+        let session = if session.vault.as_ref() == Some(&root) {
+            session
+        } else {
+            Session::default()
+        };
+        let expanded: HashSet<PathBuf> = session.expanded.iter().cloned().collect();
+        let tree = cx.new(|cx| Tree::new(root.clone(), expanded, cx));
+        let search = cx.new(|cx| SearchPanel::new(root.clone(), small, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&tree, window, Self::on_tree_event),
+            cx.subscribe_in(&search, window, Self::on_search_event),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    // The watcher may have missed something.
+                    this.check_documents(None, cx);
+                } else {
+                    this.save_all(cx);
+                }
+            }),
+        ];
+        let workspace = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            workspace
+                .update(cx, |this, cx| this.try_quit(window, cx))
+                .unwrap_or(true)
+        });
+
+        let mut this = Self {
+            vault,
+            config,
+            fonts,
+            files: Vec::new(),
+            documents: Vec::new(),
+            active: None,
+            recent: Vec::new(),
+            tree,
+            search,
+            sidebar: Sidebar::Files,
+            sidebar_visible: true,
+            narrow: false,
+            modal: None,
+            message: problems.first().cloned().map(SharedString::from),
+            focus: cx.focus_handle(),
+            modal_focus: cx.focus_handle(),
+            _watcher: None,
+            _subscriptions: subscriptions,
+        };
+        this.focus.focus(window, cx);
+        this.watch(cx);
+        this.rescan(cx);
+        this.restore(session, window, cx);
+        this
+    }
+
+    fn show(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.message = Some(message.into());
+        cx.notify();
+    }
+
+    fn relative(&self, path: &Path) -> String {
+        path.strip_prefix(&self.vault.work_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    // Tree and changes on disk.
+
+    fn watch(&mut self, cx: &mut Context<Self>) {
+        let (sender, mut receiver) = mpsc::unbounded();
+        let root = self.vault.work_root.clone();
+        // Registering thousands of folders takes a while.
+        let start = cx.background_executor().spawn(async move {
+            watch::watch(&root, move |change| {
+                let _ = sender.unbounded_send(change);
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let watcher = start.await;
+            let started = this.update(cx, |this, cx| match watcher {
+                Ok(watcher) => this._watcher = Some(watcher),
+                Err(error) => this.show(format!("Změny na disku nejde sledovat: {error}"), cx),
+            });
+            if started.is_err() {
+                return;
+            }
+            while let Some(change) = receiver.next().await {
+                let result = this.update(cx, |this, cx| {
+                    this.rescan(cx);
+                    match change {
+                        Change::Paths(paths) => this.check_documents(Some(paths), cx),
+                        Change::Unknown => this.check_documents(None, cx),
+                    }
+                });
+                if result.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn rescan(&mut self, cx: &mut Context<Self>) {
+        let vault = self.vault.clone();
+        let scan = cx.background_executor().spawn(async move {
+            let nodes = vault.scan();
+            let files = vault::files(&nodes);
+            (nodes, files)
+        });
+        cx.spawn(async move |this, cx| {
+            let (nodes, files) = scan.await;
+            let _ = this.update(cx, |this, cx| {
+                this.files = files;
+                timing::report("tree loaded", timing::start());
+                this.tree.update(cx, |tree, cx| tree.set_nodes(nodes, cx));
+            });
+        })
+        .detach();
+    }
+
+    /// Looks whether other programs changed open notes. `None` checks all.
+    fn check_documents(&mut self, paths: Option<BTreeSet<PathBuf>>, cx: &mut Context<Self>) {
+        for document in &self.documents {
+            // A change of a parent folder concerns everything inside it.
+            let concerned = paths.as_ref().is_none_or(|paths| {
+                document
+                    .path
+                    .ancestors()
+                    .any(|ancestor| paths.contains(ancestor))
+            });
+            if !concerned {
+                continue;
+            }
+            let id = document.editor.entity_id();
+            let state = document.disk.clone();
+            let check = cx
+                .background_executor()
+                .spawn(async move { document::check(&state) });
+            cx.spawn(async move |this, cx| {
+                let change = check.await;
+                let _ = this.update(cx, |this, cx| this.on_disk_change(id, change, cx));
+            })
+            .detach();
+        }
+    }
+
+    fn document_index(&self, id: EntityId) -> Option<usize> {
+        self.documents
+            .iter()
+            .position(|document| document.editor.entity_id() == id)
+    }
+
+    fn on_disk_change(&mut self, id: EntityId, change: DiskChange, cx: &mut Context<Self>) {
+        let Some(ix) = self.document_index(id) else {
+            return;
+        };
+        let document = &mut self.documents[ix];
+        match change {
+            DiskChange::None => {
+                // The other program put back what we knew.
+                document.conflict = None;
+                if document.is_dirty(cx) {
+                    self.schedule_save(ix, cx);
+                }
+            }
+            DiskChange::Changed(text) if document.editor.read(cx).text() == text => {
+                accept(document, &text, cx);
+            }
+            DiskChange::Changed(text) if document.is_dirty(cx) => {
+                document.conflict = Some(Conflict::Changed(text));
+                document.autosave = None;
+            }
+            DiskChange::Changed(text) => {
+                document
+                    .editor
+                    .update(cx, |editor, cx| editor.reload(&text, cx));
+                accept(document, &text, cx);
+            }
+            DiskChange::Deleted => {
+                document.conflict = Some(Conflict::Deleted);
+                document.autosave = None;
+            }
+            DiskChange::Unreadable(error) => {
+                let message = format!("{}: {error}", self.relative(&self.documents[ix].path));
+                self.show(message, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn resolve_conflict(
+        &mut self,
+        ix: usize,
+        keep_mine: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let document = &mut self.documents[ix];
+        match (document.conflict.take(), keep_mine) {
+            (Some(Conflict::Changed(text)), true) => {
+                let mut state = document::lock(&document.disk);
+                state.fingerprint = Fingerprint::of(text.as_bytes());
+                drop(state);
+                self.save(ix, cx);
+            }
+            (Some(Conflict::Changed(text)), false) => {
+                document
+                    .editor
+                    .update(cx, |editor, cx| editor.reload(&text, cx));
+                accept(document, &text, cx);
+            }
+            (Some(Conflict::Deleted), true) => {
+                let text = document.editor.read(cx).text().to_owned();
+                let result = document
+                    .path
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| disk::write_atomic(&document.path, text.as_bytes()));
+                match result {
+                    Ok(()) => accept(document, &text, cx),
+                    Err(error) => {
+                        document.conflict = Some(Conflict::Deleted);
+                        self.show(format!("Soubor nejde uložit: {error}"), cx);
+                    }
+                }
+            }
+            (Some(Conflict::Deleted), false) => self.remove_tab(ix, window, cx),
+            (None, _) => {}
+        }
+        cx.notify();
+    }
+
+    // Saving.
+
+    fn schedule_save(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let id = self.documents[ix].editor.entity_id();
+        let delay = Duration::from_millis(self.config.autosave_ms);
+        self.documents[ix].autosave = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(ix) = this.document_index(id) {
+                    this.save(ix, cx);
+                }
+            });
+        }));
+    }
+
+    fn save(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let document = &mut self.documents[ix];
+        if document.conflict.is_some() || !document.is_dirty(cx) {
+            return;
+        }
+        let id = document.editor.entity_id();
+        let editor = document.editor.read(cx);
+        let (text, revision) = (editor.text().to_owned(), editor.revision());
+        let state = document.disk.clone();
+        let write = cx
+            .background_executor()
+            .spawn(async move { document::write(&state, &text, revision) });
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            let _ = this.update(cx, |this, cx| this.on_saved(id, revision, result, cx));
+        })
+        .detach();
+    }
+
+    fn on_saved(
+        &mut self,
+        id: EntityId,
+        revision: u64,
+        result: Result<(), SaveError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.document_index(id) else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                let document = &mut self.documents[ix];
+                document.saved_revision = document.saved_revision.max(revision);
+            }
+            Err(SaveError::Changed | SaveError::Deleted) => {
+                let paths = [self.documents[ix].path.clone()].into();
+                self.check_documents(Some(paths), cx);
+            }
+            Err(SaveError::Io(error)) => {
+                let path = self.relative(&self.documents[ix].path);
+                self.show(format!("{path} nejde uložit: {error}"), cx);
+                // Do not give up, the disk may be only temporarily full.
+                self.schedule_save(ix, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_all(&mut self, cx: &mut Context<Self>) {
+        for ix in 0..self.documents.len() {
+            self.save(ix, cx);
+        }
+    }
+
+    /// Saves without returning to the event loop. Used before closing and
+    /// before operations that work with files on disk.
+    fn flush(&mut self, ix: usize, cx: &mut Context<Self>) -> bool {
+        let document = &mut self.documents[ix];
+        if document.conflict.is_some() {
+            return false;
+        }
+        if !document.is_dirty(cx) {
+            return true;
+        }
+        let editor = document.editor.read(cx);
+        let revision = editor.revision();
+        let result = document::write(&document.disk, editor.text(), revision);
+        let ok = result.is_ok();
+        let id = document.editor.entity_id();
+        self.on_saved(id, revision, result, cx);
+        ok
+    }
+
+    fn flush_all(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut all = true;
+        for ix in 0..self.documents.len() {
+            all &= self.flush(ix, cx);
+        }
+        all
+    }
+
+    // Tabs.
+
+    fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_at(path, None, window, cx);
+    }
+
+    fn open_at(
+        &mut self,
+        path: PathBuf,
+        target: Option<(usize, std::ops::Range<usize>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match file_kind(&path) {
+            FileKind::Note => {}
+            FileKind::Drawing => return self.show("Kresby půjdou otevřít až ve fázi 5.", cx),
+            FileKind::Base => {
+                return self.show("Soubory .base nahradí kalendář a kanban (fáze 4).", cx);
+            }
+            FileKind::Other => return self.show("Tento typ souboru neumím otevřít.", cx),
+        }
+        if self.narrow {
+            self.sidebar_visible = false;
+        }
+        if let Some(ix) = self.documents.iter().position(|d| d.path == path) {
+            return self.activate(ix, target, window, cx);
+        }
+        let read = cx.background_executor().spawn({
+            let path = path.clone();
+            async move { disk::read_text(&path) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let text = read.await;
+            let _ = this.update_in(cx, |this, window, cx| match text {
+                Ok(text) => {
+                    let ix = match this.documents.iter().position(|d| d.path == path) {
+                        Some(ix) => ix,
+                        None => this.add_document(path, text, window, cx),
+                    };
+                    this.activate(ix, target, window, cx);
+                }
+                Err(error) => {
+                    let message = format!("{} nejde otevřít: {error}", this.relative(&path));
+                    this.show(message, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn add_document(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let fingerprint = Fingerprint::of(text.as_bytes());
+        let fonts = self.fonts.clone();
+        let editor = cx.new(|cx| Editor::note(text, fonts, cx));
+        let subscription =
+            cx.subscribe_in(&editor, window, |this, editor, event, _, cx| match event {
+                EditorEvent::Changed => {
+                    if let Some(ix) = this.document_index(editor.entity_id())
+                        && this.documents[ix].conflict.is_none()
+                    {
+                        this.schedule_save(ix, cx);
+                    }
+                    cx.notify();
+                }
+            });
+        self.documents.push(Document {
+            path: path.clone(),
+            disk: Arc::new(Mutex::new(DiskState {
+                path,
+                fingerprint,
+                revision: 0,
+            })),
+            saved_revision: 0,
+            conflict: None,
+            autosave: None,
+            editor,
+            _subscription: subscription,
+        });
+        self.documents.len() - 1
+    }
+
+    fn activate(
+        &mut self,
+        ix: usize,
+        target: Option<(usize, std::ops::Range<usize>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active = Some(ix);
+        self.message = None;
+        let document = &self.documents[ix];
+        let path = document.path.clone();
+        if let Some((line, range)) = target {
+            document
+                .editor
+                .update(cx, |editor, cx| editor.show_match(line, range, cx));
+        }
+        self.recent.retain(|recent| recent != &path);
+        self.recent.insert(0, path.clone());
+        self.tree.update(cx, |tree, cx| tree.reveal(&path, cx));
+        window.set_window_title(&format!("{} – {APP_NAME}", title(&path)));
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active {
+            Some(ix) => self.documents[ix].editor.focus_handle(cx).focus(window, cx),
+            None => self.focus.focus(window, cx),
+        }
+    }
+
+    fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.flush(ix, cx) {
+            self.remove_tab(ix, window, cx);
+        } else {
+            let id = self.documents[ix].editor.entity_id();
+            self.modal = Some(Modal::ConfirmDiscard(Some(id)));
+            self.modal_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.documents.remove(ix);
+        let next = match self.active {
+            Some(active) if active > ix => Some(active - 1),
+            Some(active) if active == ix => {
+                (!self.documents.is_empty()).then(|| ix.min(self.documents.len() - 1))
+            }
+            other => other,
+        };
+        match next {
+            Some(next) => self.activate(next, None, window, cx),
+            None => {
+                self.active = None;
+                window.set_window_title(APP_NAME);
+                self.focus.focus(window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn switch_tab(&mut self, delta: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = self.active {
+            let ix = (active + delta) % self.documents.len();
+            self.activate(ix, None, window, cx);
+        }
+    }
+
+    // Session and quitting.
+
+    fn restore(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        let read = cx.background_executor().spawn(async move {
+            let texts: Vec<_> = session
+                .tabs
+                .into_iter()
+                .filter(|path| file_kind(path) == FileKind::Note)
+                .filter_map(|path| Some((disk::read_text(&path).ok()?, path)))
+                .collect();
+            (texts, session.active)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (texts, active) = read.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                for (text, path) in texts {
+                    if path.starts_with(&this.vault.work_root)
+                        && !this.documents.iter().any(|d| d.path == path)
+                    {
+                        this.add_document(path, text, window, cx);
+                    }
+                }
+                if this.active.is_none() && !this.documents.is_empty() {
+                    let ix = this
+                        .documents
+                        .iter()
+                        .position(|d| Some(&d.path) == active.as_ref())
+                        .unwrap_or(0);
+                    this.activate(ix, None, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_session(&self, cx: &App) {
+        let mut expanded: Vec<_> = self.tree.read(cx).expanded.iter().cloned().collect();
+        expanded.sort();
+        let session = Session {
+            vault: Some(self.vault.work_root.clone()),
+            tabs: self.documents.iter().map(|d| d.path.clone()).collect(),
+            active: self.active.map(|ix| self.documents[ix].path.clone()),
+            expanded,
+        };
+        if let Err(error) = session.save() {
+            eprintln!("session was not saved: {error}");
+        }
+    }
+
+    /// Returns whether the window may close.
+    fn try_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.flush_all(cx) {
+            self.modal = Some(Modal::ConfirmDiscard(None));
+            self.modal_focus.focus(window, cx);
+            cx.notify();
+            return false;
+        }
+        self.save_session(cx);
+        true
+    }
+
+    // Search and quick open.
+
+    fn on_search_event(
+        &mut self,
+        panel: &Entity<SearchPanel>,
+        event: &SearchEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SearchEvent::Open { path, line, range } => {
+                let target = Some((*line, range.clone()));
+                self.open_at(path.clone(), target, window, cx);
+            }
+            SearchEvent::Search => {
+                let open: HashMap<_, _> = self
+                    .documents
+                    .iter()
+                    .map(|d| (d.path.clone(), d.editor.read(cx).text().to_owned()))
+                    .collect();
+                panel.update(cx, |panel, cx| panel.search(open, cx));
+            }
+        }
+    }
+
+    fn quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.active.map(|ix| self.documents[ix].path.clone());
+        let is_note = |path: &PathBuf| file_kind(path) == FileKind::Note;
+        let known: HashSet<&PathBuf> = self.files.iter().collect();
+        let mut files: Vec<PathBuf> = self
+            .recent
+            .iter()
+            .filter(|path| known.contains(path) && Some(*path) != current.as_ref())
+            .cloned()
+            .collect();
+        let recent: HashSet<PathBuf> = files.iter().cloned().collect();
+        files.extend(
+            self.files
+                .iter()
+                .filter(|path| is_note(path) && !recent.contains(*path))
+                .cloned(),
+        );
+        let fonts = Fonts {
+            size: 15.,
+            ..self.fonts.clone()
+        };
+        let root = self.vault.work_root.clone();
+        let palette = cx.new(|cx| Palette::new(&root, files, fonts, cx));
+        let subscription =
+            cx.subscribe_in(&palette, window, |this, _, event, window, cx| match event {
+                PaletteEvent::Open(path) => {
+                    this.modal = None;
+                    this.open(path.clone(), window, cx);
+                }
+                PaletteEvent::Close => this.cancel(window, cx),
+            });
+        palette.focus_handle(cx).focus(window, cx);
+        self.modal = Some(Modal::Palette(palette, subscription));
+        cx.notify();
+    }
+
+    fn show_sidebar(&mut self, sidebar: Sidebar, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar = sidebar;
+        self.sidebar_visible = true;
+        match sidebar {
+            Sidebar::Files => self.tree.focus_handle(cx).focus(window, cx),
+            Sidebar::Search => self.search.focus_handle(cx).focus(window, cx),
+        }
+        cx.notify();
+    }
+
+    // File operations.
+
+    fn on_tree_event(
+        &mut self,
+        _: &Entity<Tree>,
+        event: &TreeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.clone() {
+            TreeEvent::Open(path) => self.open(path, window, cx),
+            TreeEvent::NewNote(dir) => self.prompt(Prompt::NewNote { dir }, window, cx),
+            TreeEvent::NewFolder(dir) => self.prompt(Prompt::NewFolder { dir }, window, cx),
+            TreeEvent::Rename(path) => self.prompt(Prompt::Rename { path }, window, cx),
+            TreeEvent::Trash(path) => {
+                self.modal = Some(Modal::ConfirmTrash(path));
+                self.modal_focus.focus(window, cx);
+                cx.notify();
+            }
+            TreeEvent::Move { from, to_dir } => {
+                if let Some(name) = from.file_name() {
+                    let to = to_dir.join(name);
+                    self.plan_rename(from, to, window, cx);
+                }
+            }
+        }
+    }
+
+    fn prompt(&mut self, prompt: Prompt, window: &mut Window, cx: &mut Context<Self>) {
+        let fonts = Fonts {
+            size: 15.,
+            ..self.fonts.clone()
+        };
+        let input = cx.new(|cx| Editor::input("Název", fonts, cx));
+        if let Prompt::Rename { path } = &prompt {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let stem = if path.is_dir() {
+                name.len()
+            } else {
+                name.strip_suffix(".excalidraw.md")
+                    .or(name.rsplit_once('.').map(|(stem, _)| stem))
+                    .map_or(name.len(), str::len)
+            };
+            input.update(cx, |input, cx| input.set_input(&name, 0..stem, cx));
+        }
+        input.focus_handle(cx).focus(window, cx);
+        self.modal = Some(Modal::Prompt {
+            prompt,
+            input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.modal.take() {
+            Some(Modal::Prompt {
+                prompt,
+                input,
+                error: _,
+            }) => {
+                let name = input.read(cx).text().to_owned();
+                if let Err(error) = self.confirm_prompt(&prompt, &name, window, cx) {
+                    self.modal = Some(Modal::Prompt {
+                        prompt,
+                        input,
+                        error: Some(error.to_string().into()),
+                    });
+                }
+            }
+            Some(Modal::ConfirmTrash(path)) => self.trash(path, window, cx),
+            Some(Modal::ConfirmRename(plan)) => self.apply_rename(plan, window, cx),
+            Some(Modal::ConfirmDiscard(Some(id))) => {
+                if let Some(ix) = self.document_index(id) {
+                    self.remove_tab(ix, window, cx);
+                }
+            }
+            Some(Modal::ConfirmDiscard(None)) => {
+                self.save_session(cx);
+                cx.quit();
+            }
+            // The palette confirms by itself.
+            other => self.modal = other,
+        }
+        cx.notify();
+    }
+
+    fn confirm_prompt(
+        &mut self,
+        prompt: &Prompt,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        match prompt {
+            Prompt::NewNote { dir } => {
+                let path = self.vault.create_note(dir, name)?;
+                self.open(path, window, cx);
+            }
+            Prompt::NewFolder { dir } => {
+                let path = self.vault.create_dir(dir, name)?;
+                self.tree.update(cx, |tree, cx| tree.reveal(&path, cx));
+                self.focus_editor(window, cx);
+            }
+            Prompt::Rename { path } => {
+                let name = vault::valid_name(name)?;
+                let to = path.with_file_name(name);
+                if &to == path {
+                    self.focus_editor(window, cx);
+                    return Ok(());
+                }
+                self.vault.check_rename(path, &to)?;
+                self.plan_rename(path.clone(), to, window, cx);
+            }
+        }
+        self.rescan(cx);
+        Ok(())
+    }
+
+    fn plan_rename(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.vault.check_rename(&from, &to) {
+            return self.show(format!("Nejde přesunout: {error}"), cx);
+        }
+        // The plan works with files, so they must contain the latest text.
+        if !self.flush_all(cx) {
+            return self.show("Nejdřív vyřeš neuložené změny v otevřených poznámkách.", cx);
+        }
+        let vault = self.vault.clone();
+        let plan = cx.background_executor().spawn(async move {
+            let files = vault::files(&vault.scan());
+            links::plan_rename(&vault, &files, &from, &to)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let plan = plan.await;
+            let _ = this.update_in(cx, |this, window, cx| match plan {
+                Ok(plan) if plan.changes.is_empty() => this.apply_rename(plan, window, cx),
+                Ok(plan) => {
+                    this.modal = Some(Modal::ConfirmRename(plan));
+                    this.modal_focus.focus(window, cx);
+                    cx.notify();
+                }
+                Err(error) => this.show(format!("Nejde přejmenovat: {error}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn apply_rename(&mut self, plan: RenamePlan, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_editor(window, cx);
+        // Something may have been typed since the plan was made.
+        if !self.flush_all(cx) {
+            return self.show("Přejmenování zrušeno kvůli neuloženým změnám.", cx);
+        }
+        let vault = self.vault.clone();
+        let (from, to) = (plan.from.clone(), plan.to.clone());
+        let apply = cx
+            .background_executor()
+            .spawn(async move { links::apply_rename(&vault, &plan) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = apply.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(problems) => {
+                        this.moved(&from, &to);
+                        if let Some(problem) = problems.first() {
+                            this.show(format!("Některé odkazy nejde opravit: {problem}"), cx);
+                        }
+                        if let Some(ix) = this.active
+                            && this.documents[ix].path.starts_with(&to)
+                        {
+                            this.activate(ix, None, window, cx);
+                        }
+                    }
+                    Err(error) => this.show(format!("Nejde přejmenovat: {error}"), cx),
+                }
+                this.rescan(cx);
+                this.check_documents(None, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn moved(&mut self, from: &Path, to: &Path) {
+        let update = |path: &mut PathBuf| {
+            if let Ok(rest) = path.strip_prefix(from) {
+                *path = if rest.as_os_str().is_empty() {
+                    to.to_path_buf()
+                } else {
+                    to.join(rest)
+                };
+            }
+        };
+        for document in &mut self.documents {
+            update(&mut document.path);
+            document::lock(&document.disk).path = document.path.clone();
+        }
+        self.recent.iter_mut().for_each(update);
+    }
+
+    fn trash(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // The trash should contain the latest text.
+        if !self.flush_all(cx) {
+            return self.show("Nejdřív vyřeš neuložené změny v otevřených poznámkách.", cx);
+        }
+        self.focus_editor(window, cx);
+        let vault = self.vault.clone();
+        let trash = cx.background_executor().spawn({
+            let path = path.clone();
+            async move { vault.trash(&path) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = trash.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(()) => {
+                        while let Some(ix) = this
+                            .documents
+                            .iter()
+                            .position(|d| d.path.starts_with(&path) && !d.is_dirty(cx))
+                        {
+                            this.remove_tab(ix, window, cx);
+                        }
+                        this.show(format!("Přesunuto do koše: {}", this.relative(&path)), cx);
+                    }
+                    Err(error) => this.show(format!("Nejde přesunout do koše: {error}"), cx),
+                }
+                this.rescan(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = None;
+        self.message = None;
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    // Rendering.
+
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .id("tabs")
+            .flex_none()
+            .flex()
+            .h(px(34.))
+            .overflow_x_scroll()
+            .bg(color(theme::SURFACE))
+            .children(self.documents.iter().enumerate().map(|(ix, document)| {
+                let is_active = self.active == Some(ix);
+                let marker = if document.conflict.is_some() {
+                    Some(theme::LOVE)
+                } else {
+                    document.is_dirty(cx).then_some(theme::GOLD)
+                };
+                div()
+                    .id(("tab", ix))
+                    .flex_none()
+                    .max_w(px(220.))
+                    .h_full()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_color(color(if is_active { theme::TEXT } else { theme::MUTED }))
+                    .when(is_active, |div| div.bg(color(theme::BASE)))
+                    .child(div().min_w_0().truncate().child(title(&document.path)))
+                    .child(
+                        div()
+                            .id(("close", ix))
+                            .w(px(16.))
+                            .flex_none()
+                            .text_center()
+                            .text_color(color(marker.unwrap_or(theme::MUTED)))
+                            .hover(|style| style.text_color(color(theme::LOVE)))
+                            .child(if marker.is_some() { "●" } else { "×" })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(ix, window, cx)
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.activate(ix, None, window, cx)
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| this.close_tab(ix, window, cx)),
+                    )
+            }))
+    }
+
+    fn render_conflict(
+        &self,
+        ix: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (text, load, keep) = match self.documents[ix].conflict.as_ref()? {
+            Conflict::Changed(_) => (
+                "Soubor změnil jiný program a máš v něm neuložené změny.",
+                "Načíst z disku",
+                "Nechat moje",
+            ),
+            Conflict::Deleted => ("Soubor na disku už neexistuje.", "Zavřít", "Uložit znovu"),
+        };
+        Some(
+            div()
+                .flex_none()
+                .px_4()
+                .py_2()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .bg(color(theme::OVERLAY))
+                .border_b_1()
+                .border_color(color(theme::LOVE))
+                .child(div().flex_1().min_w(px(200.)).child(text))
+                .child(
+                    ui::button("load", load)
+                        .bg(color(theme::HIGHLIGHT))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.resolve_conflict(ix, false, window, cx)
+                        })),
+                )
+                .child(
+                    ui::button("keep", keep)
+                        .bg(color(theme::HIGHLIGHT))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.resolve_conflict(ix, true, window, cx)
+                        })),
+                ),
+        )
+    }
+
+    fn render_status(&self, cx: &App) -> impl IntoElement + use<> {
+        let position = self.active.map(|ix| {
+            let (line, column) = self.documents[ix].editor.read(cx).position();
+            format!("{line}:{column}")
+        });
+        let state = self.active.map(|ix| {
+            let document = &self.documents[ix];
+            if document.conflict.is_some() {
+                "konflikt"
+            } else if document.is_dirty(cx) {
+                "neuloženo"
+            } else {
+                "uloženo"
+            }
+        });
+        let path = self
+            .active
+            .map(|ix| self.relative(&self.documents[ix].path))
+            .unwrap_or_default();
+        div()
+            .flex_none()
+            .h(px(24.))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_4()
+            .text_xs()
+            .bg(color(theme::SURFACE))
+            .text_color(color(theme::MUTED))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .map(|div| match self.message.clone() {
+                        Some(message) => div.text_color(color(theme::GOLD)).child(message),
+                        None => div.child(path),
+                    }),
+            )
+            .children(position)
+            .children(state)
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tab = |label: &'static str, sidebar: Sidebar| {
+            let active = self.sidebar == sidebar;
+            div()
+                .id(label)
+                .px_3()
+                .h_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_color(color(if active { theme::TEXT } else { theme::MUTED }))
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.show_sidebar(sidebar, window, cx)
+                }))
+        };
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .h_full()
+            .w(px(280.))
+            .max_w_full()
+            .bg(color(theme::SURFACE))
+            .border_r_1()
+            .border_color(color(theme::OVERLAY))
+            .text_sm()
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(34.))
+                    .flex()
+                    .child(tab("Soubory", Sidebar::Files))
+                    .child(tab("Hledat", Sidebar::Search)),
+            )
+            .child(div().flex_1().min_h_0().child(match self.sidebar {
+                Sidebar::Files => self.tree.clone().into_any_element(),
+                Sidebar::Search => self.search.clone().into_any_element(),
+            }))
+    }
+
+    fn render_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let buttons = |confirm: &'static str, cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .child(ui::button("cancel", "Zrušit").on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.cancel(window, cx)),
+                ))
+                .child(ui::primary_button("confirm", confirm).on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.confirm(window, cx)),
+                ))
+        };
+        let content = match self.modal.as_ref()? {
+            Modal::Palette(palette, _) => palette.clone().into_any_element(),
+            Modal::Prompt {
+                prompt,
+                input,
+                error,
+            } => {
+                let title = match prompt {
+                    Prompt::NewNote { dir } => format!("Nová poznámka v {}", self.dir_name(dir)),
+                    Prompt::NewFolder { dir } => format!("Nová složka v {}", self.dir_name(dir)),
+                    Prompt::Rename { path } => format!("Přejmenovat {}", self.relative(path)),
+                };
+                let action = match prompt {
+                    Prompt::Rename { .. } => "Přejmenovat",
+                    _ => "Vytvořit",
+                };
+                ui::dialog(title)
+                    .child(ui::field().child(input.clone()))
+                    .children(
+                        error
+                            .clone()
+                            .map(|error| div().text_color(color(theme::LOVE)).child(error)),
+                    )
+                    .child(buttons(action, cx))
+                    .into_any_element()
+            }
+            Modal::ConfirmTrash(path) => ui::dialog("Přesunout do koše?")
+                .child(self.relative(path))
+                .child(buttons("Přesunout do koše", cx))
+                .into_any_element(),
+            Modal::ConfirmRename(plan) => {
+                let links = plan.changes.iter().map(|change| change.links).sum();
+                let files = plan.changes.len();
+                ui::dialog("Opravit odkazy?")
+                    .child(format!(
+                        "{} → {}",
+                        self.relative(&plan.from),
+                        self.relative(&plan.to)
+                    ))
+                    .child(format!(
+                        "Upraví se {} ({}).",
+                        ui::plural(files, "soubor", "soubory", "souborů"),
+                        ui::plural(links, "odkaz", "odkazy", "odkazů")
+                    ))
+                    .child(buttons("Přejmenovat a opravit", cx))
+                    .into_any_element()
+            }
+            Modal::ConfirmDiscard(_) => ui::dialog("Zahodit neuložené změny?")
+                .child(
+                    "Některé změny nejde uložit, protože soubor na disku se mezitím změnil, \
+                     zmizel nebo do něj nejde zapisovat.",
+                )
+                .child(buttons("Zahodit změny", cx))
+                .into_any_element(),
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .p_4()
+                .pt(px(60.))
+                .flex()
+                .justify_center()
+                .items_start()
+                .bg(gpui::rgba(0x00000066))
+                .occlude()
+                .key_context("Menu")
+                .track_focus(&self.modal_focus)
+                .child(content),
+        )
+    }
+
+    fn dir_name(&self, dir: &Path) -> String {
+        let relative = self.relative(dir);
+        if relative.is_empty() {
+            "kořenové složce".into()
+        } else {
+            relative
+        }
+    }
+}
+
+/// The editor now contains exactly what is on disk.
+fn accept(document: &mut Document, text: &str, cx: &App) {
+    let revision = document.editor.read(cx).revision();
+    let mut state = document::lock(&document.disk);
+    state.fingerprint = Fingerprint::of(text.as_bytes());
+    state.revision = revision;
+    drop(state);
+    document.saved_revision = revision;
+    document.conflict = None;
+    document.autosave = None;
+}
+
+fn title(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.strip_suffix(".md").unwrap_or(&name).to_owned()
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let narrow = window.viewport_size().width < px(NARROW);
+        if narrow != self.narrow {
+            self.narrow = narrow;
+            self.sidebar_visible = !narrow;
+        }
+        let has_modal = self.modal.is_some();
+        let sidebar = self
+            .sidebar_visible
+            .then(|| self.render_sidebar(cx).into_any_element());
+        let main = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(self.render_tabs(cx))
+            .children(self.active.and_then(|ix| self.render_conflict(ix, cx)))
+            .child(match self.active {
+                Some(ix) => div()
+                    .flex_1()
+                    .min_h_0()
+                    .pl(px(if narrow { 12. } else { 32. }))
+                    .pt_2()
+                    .child(self.documents[ix].editor.clone()),
+                None => div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(color(theme::MUTED))
+                    .child("Ctrl+P otevře poznámku, Ctrl+N vytvoří novou"),
+            });
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(color(theme::BASE))
+            .text_color(color(theme::TEXT))
+            .text_size(px(15.))
+            .font_family(self.fonts.text.clone())
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &Cancel, window, cx| this.cancel(window, cx)))
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| this.confirm(window, cx)))
+            .on_action(cx.listener(|this, _: &Quit, window, cx| {
+                if this.try_quit(window, cx) {
+                    cx.quit();
+                }
+            }))
+            // Shortcuts must not change anything behind an open dialog.
+            .when(!has_modal, |div| {
+                div.on_action(
+                    cx.listener(|this, _: &QuickOpen, window, cx| this.quick_open(window, cx)),
+                )
+                .on_action(cx.listener(|this, _: &SearchNotes, window, cx| {
+                    this.show_sidebar(Sidebar::Search, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &ShowFiles, window, cx| {
+                    this.show_sidebar(Sidebar::Files, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                    this.sidebar_visible = !this.sidebar_visible;
+                    this.focus_editor(window, cx);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &NewNote, window, cx| {
+                    let dir = this.tree.read(cx).target_dir();
+                    this.prompt(Prompt::NewNote { dir }, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &Save, _, cx| this.save_all(cx)))
+                .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                    if let Some(ix) = this.active {
+                        this.close_tab(ix, window, cx)
+                    }
+                }))
+                .on_action(
+                    cx.listener(|this, _: &NextTab, window, cx| this.switch_tab(1, window, cx)),
+                )
+                .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
+                    let back = this.documents.len().saturating_sub(1);
+                    this.switch_tab(back, window, cx)
+                }))
+            })
+            .child(div().flex_1().min_h_0().relative().flex().map(|div| {
+                if narrow {
+                    div.child(main).children(sidebar.map(|sidebar| {
+                        gpui::div()
+                            .absolute()
+                            .inset_0()
+                            .occlude()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.sidebar_visible = false;
+                                    this.focus_editor(window, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                gpui::div()
+                                    .h_full()
+                                    .w(px(280.))
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(sidebar),
+                            )
+                    }))
+                } else {
+                    div.children(sidebar).child(main)
+                }
+            }))
+            .child(self.render_status(cx))
+            .children(self.render_modal(cx))
+    }
+}
