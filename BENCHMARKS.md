@@ -131,3 +131,18 @@ Stejný postup, balíček z `nix build`, starty 5 běhů.
 | Psaní uprostřed 5 000 řádků (66 vstupů) | < 16 ms | medián 3,4 ms, p95 4,2 ms, nejhůř 5,2 ms |
 | CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
 | RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 112 / 77, 113 / 78, 129 / 94 MB |
+
+## Víc složek (2026-12-30, ea728e0)
+
+Stejný postup, balíček z `nix build`, starty 5 běhů.
+
+| Metrika | Cíl | Naměřeno |
+|---|---|---|
+| První snímek, teplá cache | < 500 ms | 298–324 ms |
+| Načtený strom, teplá cache | < 500 ms | 332–396 ms |
+| Psaní uprostřed 5 000 řádků (66 vstupů) | < 16 ms | medián 3,5 ms, p95 4,5 ms, nejhůř 5,3 ms |
+| CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
+| RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 106 / 70, 108 / 71, 123 / 86 MB |
+
+Pomalejší start než u 5583be5 není změnou v kódu: při střídavém spouštění obou verzí (po 6 bězích) byl první snímek
+144–320 ms u staré a 147–309 ms u nové.
