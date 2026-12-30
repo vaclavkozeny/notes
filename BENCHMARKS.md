@@ -159,3 +159,15 @@ Stejný postup, balíček z `nix build`, starty 5 běhů.
 | Psaní v buňce tabulky s 500 řádky (31 vstupů) | < 16 ms | medián 6,6 ms, p95 13,7 ms, nejhůř 14,8 ms |
 | CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
 | RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 114 / 77, 115 / 78, 127 / 90 MB |
+
+## Panel Git (2026-12-30, 4966054)
+
+Stejný postup, balíček z `nix build`, starty 5 běhů.
+
+| Metrika | Cíl | Naměřeno |
+|---|---|---|
+| První snímek, teplá cache | < 500 ms | 307–332 ms |
+| Načtený strom, teplá cache | < 500 ms | 360–400 ms |
+| Psaní uprostřed 5 000 řádků (66 vstupů) | < 16 ms | medián 2,0 ms, p95 3,6 ms, nejhůř 6,8 ms |
+| CPU v klidu (10 s) | ~0 % | pod rozlišením měření |
+| RAM (RSS / PSS) po startu, s dlouhou poznámkou, po hledání | – | 118 / 89, 119 / 90, 125 / 95 MB |
