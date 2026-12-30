@@ -568,6 +568,7 @@ impl Workspace {
     fn update_fonts(&mut self, cx: &mut Context<Self>) {
         (self.fonts, self.ui_fonts) = fonts(&self.config);
         self.media.set_fonts(&self.fonts.text, &self.fonts.code);
+        cx.set_global(ui::TipFont(self.ui_fonts.text.clone()));
         for document in &self.documents {
             let fonts = self.fonts.clone();
             match &document.view {

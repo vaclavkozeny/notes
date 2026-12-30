@@ -169,7 +169,16 @@ pub fn project_cells(
     let cells = table::cells(line, prefix).into_iter();
     cells
         .map(|cell| {
-            let range = cell.content;
+            let mut range = cell.content;
+            // Spaces that have just been typed at the end.
+            if let Some(selected) = view.selection.clone().filter(Range::is_empty) {
+                let is_typed = selected.end > range.end
+                    && line[range.end..selected.end].trim().is_empty()
+                    && !line[..range.end].ends_with(char::is_whitespace);
+                if is_typed {
+                    range.end = selected.end;
+                }
+            }
             let mut painter = Painter {
                 line,
                 view,

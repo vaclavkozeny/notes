@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, ClickEvent, Context, Entity, EntityId, FocusHandle, Focusable, MouseButton,
+    AnyElement, App, ClickEvent, Context, Entity, EntityId, FocusHandle, Focusable, MouseButton,
     MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Subscription, Task, Window,
     anchored, deferred, div, prelude::*, px,
 };
@@ -38,6 +38,7 @@ use crate::math_commands;
 use crate::media::Media;
 use crate::palette::{Palette, PaletteEvent};
 use crate::planner::{Job, Mode, Planner};
+use crate::ribbon::RIBBON;
 use crate::search_panel::{SearchEvent, SearchPanel};
 use crate::settings::{SettingsForm, Zoom};
 use crate::status::{self, Counts};
@@ -49,7 +50,7 @@ use crate::ui;
 
 /// Below this width the sidebar covers the note instead of squeezing it.
 const NARROW: f32 = 640.;
-const TOP_BAR: f32 = 40.;
+pub(crate) const TOP_BAR: f32 = 40.;
 /// Strip beside the note in the color of the bars.
 const EDGE: f32 = 8.;
 const TAB: f32 = 180.;
@@ -259,6 +260,7 @@ impl Workspace {
             .spawn(async { math_commands::COMMANDS.len() })
             .detach();
         this.media.set_fonts(&this.fonts.text, &this.fonts.code);
+        cx.set_global(ui::TipFont(this.ui_fonts.text.clone()));
         this.start_clock(cx);
         this.start_sync(cx);
         this.watch(cx);
@@ -715,7 +717,7 @@ impl Workspace {
         }
     }
 
-    fn new_drawing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn new_drawing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.vault.work_root.join("-");
         match attachments::folder(&self.vault, &self.config.drawings, &root) {
             Ok(dir) if dir.is_dir() => self.create_drawing(dir, window, cx),
@@ -1453,7 +1455,7 @@ impl Workspace {
     // Rendering.
 
     /// The note on the screen; the calendar may be there instead.
-    fn note_shown(&self, cx: &App) -> Option<usize> {
+    pub(crate) fn note_shown(&self, cx: &App) -> Option<usize> {
         self.active.filter(|_| !self.planner.read(cx).visible)
     }
 
@@ -1472,33 +1474,16 @@ impl Workspace {
                 &self.config.style.sidebar,
                 theme::SURFACE,
             )))
-            .child({
-                let is_active = self.planner.read(cx).visible;
-                let tint = color(if is_active {
-                    theme::TEXT
-                } else {
-                    theme::SUBTLE
-                });
-                div()
-                    .id("planner")
-                    .flex_none()
-                    .size(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .map(|div| {
-                        if is_active {
-                            div.bg(color(theme::HIGHLIGHT))
-                        } else {
-                            div.hover(|style| style.bg(color(theme::OVERLAY)))
-                        }
-                    })
-                    .child(icon("calendar-days", 16., tint))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.show_planner(None, window, cx)
-                    }))
+            // Wide windows have a bar with icons for this.
+            .when(self.narrow, |tabs| {
+                tabs.child(
+                    ui::icon_button("panel-left", "Postranní panel", theme::SUBTLE)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.sidebar_visible = true;
+                            cx.notify();
+                        })),
+                )
             })
             .children(self.documents.iter().enumerate().map(|(ix, document)| {
                 let is_active = self.note_shown(cx) == Some(ix);
@@ -1818,7 +1803,11 @@ impl Workspace {
             )
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_sidebar(
+        &self,
+        tools: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let tab = |label: &'static str, name: &'static str, sidebar: Sidebar| {
             let active = self.sidebar == sidebar;
             let text = color(if active { theme::TEXT } else { theme::MUTED });
@@ -1851,6 +1840,7 @@ impl Workspace {
             .flex_col()
             .h_full()
             .w(px(280.))
+            .min_w_0()
             .max_w_full()
             .bg(color(theme::chosen(
                 &self.config.style.sidebar,
@@ -1871,6 +1861,7 @@ impl Workspace {
                 Sidebar::Files => self.tree.clone().into_any_element(),
                 Sidebar::Search => self.search.clone().into_any_element(),
             }))
+            .children(tools)
             .child(self.render_folder(cx))
     }
 
@@ -2094,11 +2085,18 @@ impl Render for Workspace {
         let has_modal = self.modal.is_some();
         let shown = self.note_shown(cx);
         let has_planner = self.planner.read(cx).visible;
+        let table = self.table_place(cx);
+        let has_tools = self.sidebar_visible && !narrow;
+        let tools = table.map(|place| self.render_table_tools(&place, !has_tools, cx));
+        let (side_tools, strip) = if has_tools {
+            (tools, None)
+        } else {
+            (None, tools)
+        };
         let sidebar = self
             .sidebar_visible
-            .then(|| self.render_sidebar(cx).into_any_element());
-        // In a narrow window the sidebar lies over the note.
-        let has_sidebar = sidebar.is_some() && !narrow;
+            .then(|| self.render_sidebar(side_tools, cx).into_any_element());
+        let ribbon = (self.sidebar_visible || !narrow).then(|| self.render_ribbon(cx));
         let main = div()
             .flex_1()
             .min_w_0()
@@ -2114,7 +2112,7 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .mr(px(EDGE))
-                    .when(!has_sidebar, |div| div.ml(px(EDGE)))
+                    .when(narrow, |div| div.ml(px(EDGE)))
                     .overflow_hidden()
                     .rounded(px(theme::CORNER))
                     .border_1()
@@ -2137,7 +2135,8 @@ impl Render for Workspace {
                             .text_color(color(theme::MUTED))
                             .child("Ctrl+P otevře poznámku, Ctrl+N vytvoří novou"),
                     }),
-            );
+            )
+            .children(strip);
         div()
             .size_full()
             .relative()
@@ -2210,6 +2209,7 @@ impl Render for Workspace {
                     };
                     this.show_planner(Some(mode), window, cx)
                 }))
+                .on_action(cx.listener(|this, _: &NewTask, window, cx| this.new_task(window, cx)))
                 .on_action(cx.listener(|this, _: &ShowKanban, window, cx| {
                     this.show_planner(Some(Mode::Kanban), window, cx)
                 }))
@@ -2261,16 +2261,23 @@ impl Render for Workspace {
                             .child(
                                 gpui::div()
                                     .h_full()
-                                    .w(px(280.))
+                                    .w(px(280. + RIBBON))
+                                    .max_w_full()
+                                    .flex()
+                                    .bg(color(theme::chosen(
+                                        &self.config.style.sidebar,
+                                        theme::SURFACE,
+                                    )))
                                     .occlude()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
+                                    .children(ribbon)
                                     .child(sidebar),
                             )
                     }))
                 } else {
-                    div.children(sidebar).child(main)
+                    div.children(ribbon).children(sidebar).child(main)
                 }
             }))
             .child(self.render_status(cx))

@@ -129,6 +129,21 @@ impl Editor {
         })
     }
 
+    /// Tables are edited as they are shown. Only a line that is not a whole
+    /// row is seen as source, for example while it is being written by hand.
+    fn table_line_revealed(&self, line: usize, block: Option<usize>) -> Option<bool> {
+        let ix = self.blocks.chain(block).last()?;
+        let block = &self.blocks.blocks[ix];
+        let BlockKind::Table(aligns) = &block.kind else {
+            return None;
+        };
+        if !self.view_lines().contains(&line) {
+            return Some(false);
+        }
+        let cells = markdown::table::cells(self.buffer.line(line), 0).len();
+        Some(line == block.lines.start + 1 || cells != aligns.len())
+    }
+
     pub(super) fn update_blocks(&mut self) {
         let draft = self.drafted_formula();
         let version = Some((self.buffer.revision(), draft));
@@ -177,7 +192,10 @@ impl Editor {
         let range = self.buffer.line_range(line);
         let selection = self.view_selection();
         let inside = selection.start <= range.end && range.start <= selection.end;
-        let revealed = self.block_revealed(info.block);
+        let revealed = match self.table_line_revealed(line, info.block) {
+            Some(revealed) => revealed,
+            None => self.block_revealed(info.block),
+        };
         let mut spec = Spec {
             role: info.role,
             prefix: info.prefix,

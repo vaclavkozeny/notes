@@ -97,6 +97,17 @@ fn arrows_visit_every_character(cx: &mut TestAppContext) {
         NOTE.grapheme_indices(true).map(|(ix, _)| ix).collect()
     };
     expected.push(NOTE.len());
+    // Pipes and dashes of the table are not seen; its last line is not whole.
+    let table = NOTE.find("| a |").unwrap()..NOTE.find("| dlouhá").unwrap();
+    let row = NOTE.find("| **x**").unwrap();
+    let cells = |line: usize, text: &str| {
+        let cells = markdown::table::cells(text, 0).into_iter();
+        cells.map(move |cell| line + cell.content.start..=line + cell.content.end)
+    };
+    let seen: Vec<_> = cells(table.start, "| a | b |")
+        .chain(cells(row, NOTE[row..].lines().next().unwrap()))
+        .collect();
+    expected.retain(|at| !table.contains(at) || seen.iter().any(|cell| cell.contains(at)));
     for offset in &expected {
         assert_eq!(head(&editor, cx), *offset);
         check_visible(&editor, cx);
@@ -131,7 +142,7 @@ fn vertical_movement_never_gets_stuck(cx: &mut TestAppContext) {
             assert!(steps < 100);
         }
         // Folded and rendered blocks open instead of being skipped.
-        assert!(steps >= NOTE.lines().count() - 1, "{steps}");
+        assert!(steps >= NOTE.lines().count() - 2, "{steps}");
     }
     assert_eq!(
         editor.read_with(cx, |editor, _| editor.text().to_owned()),
@@ -186,12 +197,14 @@ fn tables_have_aligned_columns(cx: &mut TestAppContext) {
         let offset = editor.offset_at(editor.bounds.origin + middle).unwrap();
         assert!(["1", " "].contains(&&editor.text()[offset..offset + 1]));
     });
-    // The source is shown when the cursor comes there.
+    // Whole rows stay drawn with the cursor in them, others show the source.
+    let is_drawn = |line: usize, cx: &mut VisualTestContext| {
+        editor.read_with(cx, |editor, _| editor.visible[line].layout.grid.is_some())
+    };
     place(&editor, text.find("číslo").unwrap(), cx);
-    editor.read_with(cx, |editor, _| {
-        assert!(editor.visible.iter().all(|line| line.layout.grid.is_none()));
-        assert!(editor.visible[2].layout.height > px(0.));
-    });
+    assert!(is_drawn(1, cx) && is_drawn(4, cx));
+    place(&editor, text.find("x |").unwrap(), cx);
+    assert!(is_drawn(1, cx) && !is_drawn(4, cx));
 }
 
 #[gpui::test]
@@ -507,4 +520,112 @@ fn help_can_be_turned_off(cx: &mut TestAppContext) {
     });
     write(cx, "<end><left>x_i<right><enter>");
     assert_eq!(state(&editor, cx), "$x_i$\n|");
+}
+
+const TABLE: &str = "| a | b |\n|---|---|\n| 1 | 2 |";
+
+/// Like [`check`], but `^` marks the cursor.
+#[track_caller]
+fn check_table(cx: &mut TestAppContext, start: &str, input: &str, expected: &str) {
+    let cursor = start.find('^').unwrap_or(start.len());
+    let (editor, cx) = open(&start.replacen('^', "", 1), cx);
+    place(&editor, cursor, cx);
+    write(cx, input);
+    assert_eq!(table_state(&editor, cx), expected, "{start:?} + {input:?}");
+}
+
+fn table_state(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> String {
+    let mut text = editor.read_with(cx, |editor, _| editor.text().to_owned());
+    text.insert(head(editor, cx), '^');
+    text
+}
+
+#[gpui::test]
+fn moving_in_a_table(cx: &mut TestAppContext) {
+    let start = "| a^ | b |\n|---|---|\n| 1 | 2 |";
+    check_table(cx, start, "<tab>", "| a | b^ |\n|---|---|\n| 1 | 2 |");
+    check_table(cx, start, "<tab><tab>", "| a | b |\n|---|---|\n| 1^ | 2 |");
+    check_table(cx, start, "<enter>x", "| a | b |\n|---|---|\n| 1x^ | 2 |");
+    check_table(cx, start, "<shift-tab>", start);
+    check_table(cx, start, "<tab>x", "| a | x^ |\n|---|---|\n| 1 | 2 |");
+    let end = "| a | b |\n|---|---|\n| 1 | 2^ |";
+    check_table(cx, end, "<tab>x", &format!("{TABLE}\n| x^ |  |"));
+    check_table(cx, end, "<enter>x", &format!("{TABLE}\n|  | x^ |"));
+    check_table(cx, end, "<enter><enter>x", &format!("{TABLE}\nx^"));
+    let back = "| a | b^ |\n|---|---|\n| 1 | 2 |";
+    check_table(cx, end, "<shift-tab><shift-tab>", back);
+    // Missing cells are added on the way.
+    let short = "| a | b |\n|---|---|\n| 1^ |";
+    check_table(cx, short, "<tab>x", "| a | b |\n|---|---|\n| 1 | x^ |");
+    // Deleting stops at the edge of a cell.
+    check_table(
+        cx,
+        back,
+        "<backspace><backspace><ctrl-backspace>",
+        "| a | ^ |\n|---|---|\n| 1 | 2 |",
+    );
+    check_table(cx, start, "<delete><ctrl-delete>", start);
+    check_table(cx, start, " <backspace>", start);
+    check_table(cx, start, "<down>x", "| a | b |\n|---|---|\n| 1x^ | 2 |");
+    check_table(cx, end, "<up><home>x", "| a | x^b |\n|---|---|\n| 1 | 2 |");
+    check_table(
+        cx,
+        end,
+        "<home>x<end>y",
+        "| a | b |\n|---|---|\n| 1 | x2y^ |",
+    );
+    // The cursor goes over the hidden pipes.
+    check_table(
+        cx,
+        start,
+        "<right>x",
+        "| a | xb |\n|---|---|\n| 1 | 2 |"
+            .replace("xb", "x^b")
+            .as_str(),
+    );
+}
+
+#[gpui::test]
+fn tables_written_by_hand(cx: &mut TestAppContext) {
+    let input = "| a | b |<enter>|---|---|<enter>x<tab>y";
+    check_table(cx, "", input, "| a | b |\n|---|---|\n| x | y^ |");
+}
+
+#[gpui::test]
+fn changes_of_a_table_are_one_step_of_undo(cx: &mut TestAppContext) {
+    let (editor, cx) = open(TABLE, cx);
+    place(&editor, TABLE.len() - 2, cx);
+    for (keys, expected) in [
+        ("alt-left", "| b | a |\n| --- | --- |\n| 2^ | 1 |"),
+        ("ctrl-z", "| a | b |\n|---|---|\n| 1 | 2^ |"),
+        ("alt-up", "| a | b |\n|---|---|\n| 1 | 2^ |"),
+        ("ctrl-y", "| b | a |\n| --- | --- |\n| 2^ | 1 |"),
+    ] {
+        cx.simulate_keystrokes(keys);
+        assert_eq!(table_state(&editor, cx), expected, "{keys}");
+    }
+}
+
+#[gpui::test]
+fn new_tables(cx: &mut TestAppContext) {
+    let table = |first: &str| {
+        let empty = "|  |  |  |";
+        format!("| {first} | Sloupec 2 | Sloupec 3 |\n| --- | --- | --- |\n{empty}\n{empty}")
+    };
+    check(cx, "", "<ctrl-t>x", &format!("{}\n", table("x|")));
+    check(
+        cx,
+        "a|b\n\nc",
+        "<ctrl-t>x",
+        &format!("ab\n\n{}\n\nc", table("x|")),
+    );
+    check(
+        cx,
+        "a|\nc",
+        "<ctrl-t>x",
+        &format!("a\n\n{}\n\nc", table("x|")),
+    );
+    check(cx, "```\n|\n```", "<ctrl-t>", "```\n|\n```");
+    let quoted = table("x|").replace('\n', "\n> ");
+    check(cx, "> a|", "<ctrl-t>x", &format!("> a\n>\n> {quoted}\n>"));
 }

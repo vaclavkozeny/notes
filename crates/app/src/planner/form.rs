@@ -71,7 +71,7 @@ impl Planner {
         self.open_form(Some(task), texts, window, cx);
     }
 
-    pub(super) fn create(
+    pub(crate) fn create(
         &mut self,
         at: Option<(Date, Option<Time>)>,
         window: &mut Window,

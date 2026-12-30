@@ -1,6 +1,9 @@
 //! Small shared pieces of the interface.
 
-use gpui::{Div, FontWeight, SharedString, Stateful, div, prelude::*, px};
+use gpui::{
+    AnyView, App, Context, Div, FontWeight, Global, MouseButton, Render, SharedString, Stateful,
+    Window, div, prelude::*, px,
+};
 
 use crate::assets::icon;
 use crate::theme::{self, color};
@@ -32,6 +35,52 @@ pub fn primary_button(
         .hover(|style| style.bg(color(theme::FOAM)))
         .cursor_pointer()
         .child(label.into())
+}
+
+/// Font of explanations, which are drawn outside of the window's content.
+pub struct TipFont(pub SharedString);
+
+impl Global for TipFont {}
+
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let font = cx.try_global::<TipFont>().map(|font| font.0.clone());
+        div()
+            .when_some(font, |div, font| div.font_family(font))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(color(theme::HIGHLIGHT))
+            .bg(color(theme::OVERLAY))
+            .text_color(color(theme::TEXT))
+            .text_size(px(12.))
+            .child(self.0.clone())
+    }
+}
+
+/// For `tooltip` of an element.
+pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tip(text.clone())).into()
+}
+
+/// Only a picture with an explanation. It does not take the keyboard.
+pub fn icon_button(name: &'static str, label: impl Into<SharedString>, tint: u32) -> Stateful<Div> {
+    let label = label.into();
+    div()
+        .id(label.clone())
+        .flex_none()
+        .size(px(28.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .child(icon(name, 16., color(tint)))
+        .tooltip(tip(label))
 }
 
 pub fn dialog(title: impl Into<SharedString>) -> Div {

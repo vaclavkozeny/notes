@@ -35,6 +35,7 @@ pub fn summary(status: &Status, automatic: bool) -> Option<(String, u32)> {
         State::Pending => (format!("čeká na sync, naposledy {last}"), theme::MUTED),
         State::Running => ("synchronizuji…".into(), theme::MUTED),
         State::Offline => (format!("offline, naposledy {last}"), theme::GOLD),
+        State::LocalOnly if !automatic => ("bez remote".into(), theme::MUTED),
         State::LocalOnly => ("jen lokální commity".into(), theme::GOLD),
         State::Error(_) => (format!("chyba syncu, naposledy {last}"), theme::LOVE),
         State::Blocked(_) => ("sync stojí".into(), theme::LOVE),

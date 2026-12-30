@@ -190,7 +190,7 @@ impl EditorElement {
                         }
                         Content::Tab => {}
                         Content::Bullet => {
-                            let side = snap(point(layout.text_height * 0.28, px(0.)), window).x;
+                            let side = snap(point(layout.text_height * 0.22, px(0.)), window).x;
                             // In the middle of small letters.
                             let middle = baseline - layout.text_height * 0.18;
                             let place = snap(point(x, middle - side / 2.), window);

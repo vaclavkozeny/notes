@@ -179,7 +179,7 @@
 
 ## Připomínky po fázi 7
 
-- Tabulka se vykreslí, když v ní není kurzor; jinak je vidět její zdroj, stejně jako u vzorců a calloutů. Buňky navíc
+- (Už neplatí, viz Tabulky a lišta s ikonami.) Tabulka se vykreslí, když v ní není kurzor; jinak je vidět její zdroj, stejně jako u vzorců a calloutů. Buňky navíc
   oproti hlavičce se neukážou (tak to má i GFM), ve zdroji zůstávají. O šířce sloupců rozhoduje prvních 300 řádků.
 - Vzorec v textu delší než řádek se zalomí za znaménkem nebo relací mimo závorky. Teprve co zalomit nejde, se zmenší.
 - Velikost vzorců a nadpisů je v procentech textu, takže Ctrl a kolečko mění všechno najednou. Export do PDF
@@ -206,3 +206,13 @@
 - Když `config.toml` nejde přečíst, sync se sám nespustí. Mohlo by v něm být, že je vypnutý.
 - Přepnutí složky projde stejným uložením a posledním odesláním jako konec aplikace, pak se okno postaví znovu.
 - Vkládání obrázků je všude stejné (`![[…]]`), pro Hugo se zatím nepřizpůsobuje.
+
+## Tabulky a lišta s ikonami (2026-12-30)
+
+- Tabulka zůstává vykreslená i s kurzorem uvnitř (dřív se ukázal zdroj). Zdroj je vidět jen u řádku, který nemá stejně
+  buněk jako záhlaví, třeba když se píše ručně, a u tabulek v calloutech a citacích.
+- Úprava mění jen řádky, kterých se týká. Zdrojový text se nezarovnává mezerami, aby v gitu nebyly zbytečné změny.
+- Záhlaví nejde přesunout ani smazat, protože by se tabulka rozpadla.
+- Panel nástrojů je pod stromem souborů; když je strom schovaný, je pod poznámkou. Nikdy nezakrývá ani neposouvá text.
+- Lišta s ikonami zůstává i při schovaném stromu, v úzkém okně se otevírá spolu s ním. Kalendář se do ní přesunul
+  z lišty záložek.

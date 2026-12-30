@@ -14,6 +14,7 @@ mod math_commands;
 mod media;
 mod palette;
 mod planner;
+mod ribbon;
 mod search_panel;
 mod settings;
 mod status;

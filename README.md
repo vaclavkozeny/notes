@@ -49,6 +49,9 @@ devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 | Ctrl+B, Ctrl+I, Ctrl+K | tučné, kurzíva, odkaz | `bold`, `italic`, `insert_link` |
 | Tab, Shift+Tab | potvrdit nabídku, další a předchozí místo v šabloně | `indent`, `outdent` |
 | Ctrl+Shift+C, Ctrl+Shift+K | kalendář, kanban | `show_calendar`, `show_kanban` |
+| Ctrl+Shift+A | nový úkol | `new_task` |
+| Ctrl+T | vložit tabulku | `insert_table` |
+| Alt+šipky v tabulce | posunout řádek nebo sloupec | `move_row_up`, `move_row_down`, `move_column_left`, `move_column_right` |
 | šipky, T, Ctrl+Z v kalendáři | předchozí a další období, dnešek, vrátit změnu | `previous_period`, `next_period`, `today`, `undo_task` |
 | Ctrl+Shift+N | nová kresba | `new_drawing` |
 | Ctrl+Shift+E | export poznámky do PDF | `export_pdf` |
@@ -64,6 +67,12 @@ devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 Všechny akce jsou v nastavení na kartě Zkratky, tam jde každou změnit.
 
 Velikost textu poznámek mění Ctrl a kolečko myši.
+
+## Tabulky
+
+Tabulka se upravuje rovnou ve vykreslených buňkách. Tab a Shift+Tab chodí po buňkách, Enter o řádek níž a na konci přidá
+nový, na prázdném posledním řádku tabulku ukončí. Zarovnání, přidávání, mazání a přesouvání řádků a sloupců je v panelu
+pod stromem souborů, který se ukáže, když je v tabulce kurzor. Zdrojový text tabulky ukáže Ctrl+E.
 
 ## Víc složek a synchronizace
 

@@ -185,12 +185,34 @@ pub struct LineLayout {
 }
 
 impl LineLayout {
-    /// The row containing `offset`; a wrap position belongs to the next row.
-    pub fn row_of(&self, offset: usize) -> usize {
-        self.rows
-            .iter()
-            .rposition(|row| row.source.start <= offset)
-            .unwrap_or(0)
+    /// Rows of a cell, or of the whole line without cells.
+    pub fn rows_in(&self, cell: Option<usize>) -> &[Row] {
+        cell.and_then(|ix| self.cells.get(ix)).unwrap_or(&self.rows)
+    }
+
+    /// The cell with `offset`; places between cells belong to the next one.
+    pub fn cell_of(&self, offset: usize) -> Option<usize> {
+        let is_before = |cell: &Vec<Row>| cell.last().is_some_and(|row| offset <= row.source.end);
+        let found = self.cells.iter().position(is_before);
+        found.or(self.cells.len().checked_sub(1))
+    }
+
+    pub fn cell_at(&self, x: Pixels) -> Option<usize> {
+        let edges = self.grid.iter().flat_map(|grid| &grid.edges);
+        let column = edges.skip(1).filter(|edge| **edge <= x).count();
+        Some(column.min(self.cells.len().checked_sub(1)?))
+    }
+
+    /// The cell and its row containing `offset`; a wrap position belongs to
+    /// the next row.
+    pub fn row_of(&self, offset: usize) -> (Option<usize>, usize) {
+        let cell = self.cell_of(offset);
+        let mut rows = self.rows_in(cell).iter();
+        (
+            cell,
+            rows.rposition(|row| row.source.start <= offset)
+                .unwrap_or(0),
+        )
     }
 
     /// Rows of text: of the whole line, or of its cells.
@@ -203,18 +225,14 @@ impl LineLayout {
 
     /// The row under a place and whether it is the last one there.
     pub fn row_at(&self, x: Pixels, y: Pixels) -> (&Row, bool) {
-        let edges = self.grid.iter().flat_map(|grid| &grid.edges);
-        let column = edges.skip(1).filter(|edge| **edge <= x).count();
-        let cell = self.cells.get(column).or(self.cells.last());
-        let rows = cell.unwrap_or(&self.rows);
+        let rows = self.rows_in(self.cell_at(x));
         let ix = rows.iter().position(|row| y < row.top + row.height);
         let ix = ix.unwrap_or(rows.len() - 1);
         (&rows[ix], ix + 1 == rows.len())
     }
 
     /// Top and height of the cursor in a row, from the top of the line.
-    pub fn cursor(&self, row: usize) -> (Pixels, Pixels) {
-        let row = &self.rows[row];
+    pub fn cursor(&self, row: &Row) -> (Pixels, Pixels) {
         let top = row.top + row.baseline - self.text_baseline;
         (top, self.text_height)
     }

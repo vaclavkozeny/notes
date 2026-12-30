@@ -5,6 +5,7 @@ mod element;
 mod layout;
 mod math_input;
 mod popup;
+mod table;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -24,6 +25,7 @@ use gpui::{
 use markdown::blocks::{Blocks, Role};
 use markdown::list::{self, Enter};
 use markdown::preview::{self, Kind, Piece, Projection};
+use markdown::table::Edit;
 use notes_core::buffer::{Buffer, EditKind, Selection};
 use notes_core::config::Math;
 use notes_core::search::Query;
@@ -36,6 +38,7 @@ use element::EditorElement;
 use layout::{Env, LineLayout, Row, Spec};
 pub use layout::{Fonts, Look};
 use popup::Popup;
+pub use table::Place;
 pub use view::LinkTarget;
 use view::{CodeCache, FoldKey, Hit};
 
@@ -522,7 +525,9 @@ impl Editor {
         let range = self.buffer.line_range(line);
         let layout = self.line_layout(line, window);
         let relative = self.selection.head.min(range.end) - range.start;
-        let row = &layout.rows[layout.row_of(relative)];
+        let (cell, ix) = layout.row_of(relative);
+        let rows = layout.rows_in(cell);
+        let row = &rows[ix];
         if !end {
             // First non-blank character, then the very start.
             let start = range.start + row.source.start;
@@ -535,7 +540,7 @@ impl Editor {
             };
         }
         let end = range.start + row.source.end;
-        if end < range.end {
+        if ix + 1 < rows.len() {
             // The wrap position itself is already drawn on the next row.
             self.previous(end)
         } else {
@@ -554,33 +559,41 @@ impl Editor {
         let mut line = self.buffer.line_of(self.selection.head);
         let start = self.buffer.line_range(line).start;
         let mut layout = self.line_layout(line, window);
-        let mut row = layout.row_of(self.selection.head - start);
+        let (mut cell, mut row) = layout.row_of(self.selection.head - start);
         let x = self
             .goal_x
-            .unwrap_or_else(|| layout.rows[row].x_for_offset(self.selection.head - start));
+            .unwrap_or_else(|| layout.rows_in(cell)[row].x_for_offset(self.selection.head - start));
         for _ in 0..rows.unsigned_abs() {
             if rows < 0 {
                 if row > 0 {
                     row -= 1;
                 } else if line > 0 {
                     line -= 1;
+                    if self.is_hidden_delimiter(line) {
+                        line -= 1;
+                    }
                     layout = self.line_layout(line, window);
-                    row = layout.rows.len() - 1;
+                    cell = layout.cell_at(x);
+                    row = layout.rows_in(cell).len() - 1;
                 } else {
                     return self.move_to(0, extend, cx);
                 }
-            } else if row + 1 < layout.rows.len() {
+            } else if row + 1 < layout.rows_in(cell).len() {
                 row += 1;
             } else if line + 1 < self.buffer.line_count() {
                 line += 1;
+                if self.is_hidden_delimiter(line) && line + 1 < self.buffer.line_count() {
+                    line += 1;
+                }
                 layout = self.line_layout(line, window);
+                cell = layout.cell_at(x);
                 row = 0;
             } else {
                 return self.move_to(self.text().len(), extend, cx);
             }
         }
-        let is_last = row + 1 == layout.rows.len();
-        let offset = self.offset_in_row(line, &layout.rows[row], is_last, x);
+        let rows = layout.rows_in(cell);
+        let offset = self.offset_in_row(line, &rows[row], row + 1 == rows.len(), x);
         self.move_to(offset, extend, cx);
         self.goal_x = Some(x);
     }
@@ -599,9 +612,10 @@ impl Editor {
     fn cursor_bounds(&self, offset: usize) -> Option<Bounds<Pixels>> {
         let line = self.visible.iter().rfind(|line| line.start <= offset)?;
         let relative = offset - line.start;
-        let row = line.layout.row_of(relative);
+        let (cell, row) = line.layout.row_of(relative);
+        let row = &line.layout.rows_in(cell)[row];
         let (top, height) = line.layout.cursor(row);
-        let x = line.layout.rows[row].x_for_offset(relative) - self.scroll_x;
+        let x = row.x_for_offset(relative) - self.scroll_x;
         Some(Bounds::new(point(x, line.y + top), size(px(2.), height)))
     }
 
@@ -783,8 +797,8 @@ impl Editor {
         let line = self.buffer.line_of(self.selection.head);
         let layout = self.line_layout(line, window);
         let start = self.buffer.line_range(line).start;
-        let row = layout.row_of(self.selection.head.saturating_sub(start));
-        let (top, height) = layout.cursor(row);
+        let (cell, row) = layout.row_of(self.selection.head.saturating_sub(start));
+        let (top, height) = layout.cursor(&layout.rows_in(cell)[row]);
         let viewport = self.bounds.size.height;
         let space_above = match reveal {
             Reveal::Center => (viewport - height) / 2.,
@@ -954,6 +968,10 @@ impl Editor {
     fn delete_to(&mut self, target: usize, cx: &mut Context<Self>) {
         let head = self.selection.head;
         let range = if self.selection.is_empty() {
+            let target = self.inside_cell(target);
+            if target == head {
+                return;
+            }
             head.min(target)..head.max(target)
         } else {
             self.selection.range()
@@ -1032,6 +1050,12 @@ impl Editor {
         }
         self.replace(start..end, &new, EditKind::Other, cx);
         self.selection = Selection { anchor, head };
+    }
+
+    fn move_in_table(&mut self, edit: Edit, cx: &mut Context<Self>) {
+        if !self.edit_table(edit, cx) {
+            cx.propagate();
+        }
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1370,23 +1394,27 @@ impl Render for Editor {
             cx,
             (Left, SelectLeft, |this, extend, _| {
                 if extend || this.selection.is_empty() {
-                    this.previous(this.selection.head)
+                    let offset = this.previous(this.selection.head);
+                    this.over_cells(offset, false, extend)
                 } else {
                     this.selection.range().start
                 }
             }),
             (Right, SelectRight, |this, extend, _| {
                 if extend || this.selection.is_empty() {
-                    this.next(this.selection.head)
+                    let offset = this.next(this.selection.head);
+                    this.over_cells(offset, true, extend)
                 } else {
                     this.selection.range().end
                 }
             }),
-            (WordLeft, SelectWordLeft, |this, _, _| {
-                this.word_left(this.selection.head)
+            (WordLeft, SelectWordLeft, |this, extend, _| {
+                let offset = this.word_left(this.selection.head);
+                this.over_cells(offset, false, extend)
             }),
-            (WordRight, SelectWordRight, |this, _, _| {
-                this.word_right(this.selection.head)
+            (WordRight, SelectWordRight, |this, extend, _| {
+                let offset = this.word_right(this.selection.head);
+                this.over_cells(offset, true, extend)
             }),
             (LineStart, SelectLineStart, |this, _, window| {
                 this.visual_line_edge(false, window)
@@ -1444,6 +1472,19 @@ impl Render for Editor {
                     this.insert_link(cx)
                 }
             }))
+            .on_action(cx.listener(|this, _: &InsertTable, _, cx| this.insert_table(cx)))
+            .on_action(cx.listener(|this, _: &MoveRowUp, _, cx| {
+                this.move_in_table(Edit::MoveRow { down: false }, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveRowDown, _, cx| {
+                this.move_in_table(Edit::MoveRow { down: true }, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveColumnLeft, _, cx| {
+                this.move_in_table(Edit::MoveColumn { right: false }, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveColumnRight, _, cx| {
+                this.move_in_table(Edit::MoveColumn { right: true }, cx)
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if !this.multiline {
                     return;
@@ -1463,17 +1504,20 @@ impl Render for Editor {
                 this.delete_to(this.word_right(this.selection.head), cx)
             }))
             .on_action(cx.listener(|this, _: &NewLine, _, cx| {
-                if !this.confirm_popup(cx) {
+                if !this.confirm_popup(cx) && !this.next_row(cx) {
                     this.new_line(cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &Indent, _, cx| {
-                if !this.confirm_popup(cx) && !this.next_stop(false, cx) {
+                if !this.confirm_popup(cx)
+                    && !this.next_stop(false, cx)
+                    && !this.step_cell(false, cx)
+                {
                     this.indent(false, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &Outdent, _, cx| {
-                if !this.next_stop(true, cx) {
+                if !this.next_stop(true, cx) && !this.step_cell(true, cx) {
                     this.indent(true, cx)
                 }
             }))
