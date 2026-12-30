@@ -216,3 +216,5 @@
 - Panel nástrojů je pod stromem souborů; když je strom schovaný, je pod poznámkou. Nikdy nezakrývá ani neposouvá text.
 - Lišta s ikonami zůstává i při schovaném stromu, v úzkém okně se otevírá spolu s ním. Kalendář se do ní přesunul
   z lišty záložek.
+- Znak napsaný přes vybraný text ho obalí: `*`, `_`, `` ` ``, `~`, `$` a závorky, i zavírací. Text zůstane vybraný,
+  takže tučné písmo vznikne dvojím stisknutím `*`. Ve vzorcích obalují jen závorky, `$`, `_` a `^`.

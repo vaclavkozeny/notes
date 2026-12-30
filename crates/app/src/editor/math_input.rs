@@ -40,6 +40,8 @@ pub struct Input {
     draft: Option<usize>,
     /// Selection replaced by the first letter of a command.
     wrapped: Option<String>,
+    /// Selected text replaced by a dead key that is not finished yet.
+    pub(super) composed: Option<String>,
 }
 
 /// Moves a range over an edit. `None` if the edit reaches over its border.
@@ -100,6 +102,18 @@ fn closing(open: char) -> Option<char> {
         '{' => Some('}'),
         '$' => Some('$'),
         _ => None,
+    }
+}
+
+/// What a typed character puts around selected text. A closing bracket works
+/// like the opening one, marks of formatting only outside of formulas.
+fn around(c: char, in_formula: bool) -> Option<(char, char)> {
+    match c {
+        ')' => Some(('(', ')')),
+        ']' => Some(('[', ']')),
+        '}' => Some(('{', '}')),
+        '*' | '_' | '`' | '~' if !in_formula => Some((c, c)),
+        _ => closing(c).map(|close| (c, close)),
     }
 }
 
@@ -195,27 +209,37 @@ impl Editor {
             self.insert_template(range, &format!("{c}{{{STOP}}}"), &selected, cx);
             return true;
         }
-        let Some(close) = closing(c) else {
-            return false;
-        };
         if escaped {
             return false;
         }
-        if !selected.is_empty() {
-            let Selection { anchor, head } = self.selection;
-            self.replace(
-                range.clone(),
-                &format!("{c}{selected}{close}"),
-                EditKind::Other,
-                cx,
-            );
-            self.selection = Selection {
-                anchor: anchor + 1,
-                head: head + 1,
+        // The text stays selected, so `**` is made by typing `*` twice.
+        if let Some((open, close)) = around(c, in_formula).filter(|_| !selected.is_empty()) {
+            let mut range = range;
+            if closing(open).is_none() {
+                // Marks next to a space would not format anything.
+                let text = selected.trim_end();
+                range.end = range.start + text.len();
+                range.start = range.end - text.trim_start().len();
+            }
+            if range.is_empty() {
+                return false;
+            }
+            let is_backward = self.selection.head < self.selection.anchor;
+            let text = format!("{open}{}{close}", &self.text()[range.clone()]);
+            self.replace(range.clone(), &text, EditKind::Other, cx);
+            let (start, end) = (range.start + 1, range.end + 1);
+            let (anchor, head) = if is_backward {
+                (end, start)
+            } else {
+                (start, end)
             };
+            self.selection = Selection { anchor, head };
             self.buffer.set_cursor_after_edit(self.selection);
             return true;
         }
+        let Some(close) = closing(c) else {
+            return false;
+        };
         let free = after.is_none_or(|c| c.is_whitespace() || ")]}$,.;:|".contains(c));
         let is_price = c == '$'
             && (self.formula_before(head).is_some()

@@ -432,6 +432,54 @@ fn selection_is_wrapped(cx: &mut TestAppContext) {
         "$\\frac{ab}{|}$",
     );
     check(cx, start, "<shift-left><shift-left>{", "${|ab}$");
+    check(cx, start, "<shift-left><shift-left>)", "$(|ab)$");
+    check(cx, start, "<shift-left>*", "$a*|$");
+}
+
+#[gpui::test]
+fn selected_text_is_formatted(cx: &mut TestAppContext) {
+    let start = "jedno slovo| tady";
+    for (input, expected) in [
+        ("*", "jedno *|slovo* tady"),
+        ("**", "jedno **|slovo** tady"),
+        ("_", "jedno _|slovo_ tady"),
+        ("`", "jedno `|slovo` tady"),
+        ("~~", "jedno ~~|slovo~~ tady"),
+        ("=", "jedno =| tady"),
+        ("(", "jedno (|slovo) tady"),
+        (")", "jedno (|slovo) tady"),
+        ("]]", "jedno [[|slovo]] tady"),
+        ("}", "jedno {|slovo} tady"),
+        ("x", "jedno x| tady"),
+        ("*<ctrl-z>", "jedno |slovo tady"),
+    ] {
+        check(cx, start, &format!("<ctrl-shift-left>{input}"), expected);
+    }
+    // Spaces at the ends stay outside.
+    check(
+        cx,
+        "a |bc d",
+        "<shift-right><shift-right><shift-right>**",
+        "a **bc|** d",
+    );
+    // Without a selection it is a common character.
+    check(cx, "a|", "*b*)", "a*b*)|");
+}
+
+/// Marks that are dead keys, like on the Czech keyboard.
+#[gpui::test]
+fn dead_keys_keep_the_selection(cx: &mut TestAppContext) {
+    let (editor, cx) = open("slovo", cx);
+    write(cx, "<end><ctrl-shift-left>");
+    for (typed, expected) in [("`", "`slovo|`"), ("á", "`á|`")] {
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "´", None, window, cx);
+                editor.replace_text_in_range(None, typed, window, cx);
+            })
+        });
+        assert_eq!(state(&editor, cx), expected);
+    }
 }
 
 #[gpui::test]

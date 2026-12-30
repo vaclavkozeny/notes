@@ -126,7 +126,7 @@ drawings = "_graphics/Excalidraw"      # složka pro nové kresby
 [math]
 scale = 100                           # velikost vzorců v procentech
 menu = true                          # nabídka příkazů ve vzorcích
-auto_brackets = true                 # párové závorky a _{} ^{}
+auto_brackets = true                 # párové závorky, _{} ^{} a znaky kolem vybraného textu
 
 [style]                              # vše jde nastavit i v Nastavení → Styl
 background = "#191724"               # pozadí poznámek

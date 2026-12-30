@@ -1161,6 +1161,7 @@ impl EntityInputHandler for Editor {
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.marked = None;
+        self.input.composed = None;
         cx.notify();
     }
 
@@ -1178,7 +1179,13 @@ impl EntityInputHandler for Editor {
         if self.multiline {
             if self.marked.take().is_some() {
                 // A dead key is replaced by the character it makes.
-                self.replace(range, "", EditKind::Typing, cx);
+                let selected = self.input.composed.take().unwrap_or_default();
+                let start = range.start;
+                self.replace(range, &selected, EditKind::Typing, cx);
+                self.selection = Selection {
+                    anchor: start,
+                    head: start + selected.len(),
+                };
             } else if range != self.selection.range() {
                 self.selection = Selection {
                     anchor: range.start,
@@ -1204,6 +1211,9 @@ impl EntityInputHandler for Editor {
     ) {
         let range = self.input_range(range);
         let start = range.start;
+        if self.multiline && self.marked.is_none() && !range.is_empty() {
+            self.input.composed = Some(self.text()[range.clone()].to_owned());
+        }
         self.replace(range, text, EditKind::Typing, cx);
         if text.is_empty() {
             return;
