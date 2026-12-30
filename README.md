@@ -56,6 +56,7 @@ devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 | Ctrl+D, G, F v kresbě | duplikovat, mřížka, zobrazit vše | `duplicate`, `toggle_grid`, `zoom_fit` |
 | Ctrl+šipka nahoru/dolů, s Shiftem | vrstva výš/níž, úplně nahoru/dolů | `forward`, `backward`, `to_front`, `to_back` |
 | Ctrl+Shift+S | synchronizovat hned | `sync_now` |
+| Ctrl+Shift+O | otevřít jinou složku | `open_folder` |
 | F2, Delete ve stromu | přejmenovat, přesunout do koše | `rename`, `trash` |
 | Ctrl+, | nastavení | `show_settings` |
 | Ctrl+Q | konec | `quit` |
@@ -63,6 +64,14 @@ devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 Všechny akce jsou v nastavení na kartě Zkratky, tam jde každou změnit.
 
 Velikost textu poznámek mění Ctrl a kolečko myši.
+
+## Víc složek a synchronizace
+
+Jinou složku otevře její název dole ve stromu nebo Ctrl+Shift+O. Každá si pamatuje své záložky a to, jestli se
+synchronizuje sama. Na to se aplikace zeptá, když složku v gitovém repozitáři otevře poprvé, a dokud nedostane odpověď,
+nic neodesílá. Přepínač je i ve spodní liště. Při ruční synchronizaci aplikace sama necommituje, nestahuje ani
+neodesílá, všechno najednou udělá Ctrl+Shift+S nebo ikona mraku. Commitují se jen změny v otevřené složce, push ale
+odešle i dřívější neodeslané commity celé větve.
 
 Barvu složky a ikonu složky nebo souboru nastavíš pravým tlačítkem ve stromu.
 
@@ -122,9 +131,12 @@ h1_color = "#eb6f92"
 dd = "\\frac{\\mathrm{d}•}{\\mathrm{d}x}"
 
 [sync]
-enabled = true
+enabled = true                       # pro složky bez vlastní volby
 delay_s = 60                         # commit a push po poslední změně
 max_delay_s = 600                    # nejdéle při nepřetržité práci
+
+[auto_sync]                          # zapisuje přepínač ve spodní liště
+"/home/já/web/content" = false
 
 [keys]
 quick_open = "ctrl-o"

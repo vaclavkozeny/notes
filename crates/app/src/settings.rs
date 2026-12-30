@@ -222,18 +222,15 @@ const FLAGS: [(Section, &str, &str, &str); 3] = [
     ),
     (
         Section::Sync,
-        "sync",
-        "enabled",
-        "Změny samy commitovat a odesílat",
+        "auto_sync",
+        // Replaced by the open folder.
+        "",
+        "Tuhle složku synchronizovat automaticky",
     ),
 ];
 
-fn flags(config: &Config) -> [bool; FLAGS.len()] {
-    [
-        config.math.menu,
-        config.math.auto_brackets,
-        config.sync.enabled,
-    ]
+fn flags(config: &Config, auto_sync: bool) -> [bool; FLAGS.len()] {
+    [config.math.menu, config.math.auto_brackets, auto_sync]
 }
 
 pub struct SettingsForm {
@@ -308,11 +305,19 @@ impl SettingsForm {
                 value: read(field.kind, &text, cx).map_err(fail)?,
             });
         }
-        for ((flag, old), new) in FLAGS.iter().zip(flags(config)).zip(self.flags) {
+        for ((flag, old), new) in FLAGS
+            .iter()
+            .zip(flags(config, workspace.auto_sync))
+            .zip(self.flags)
+        {
             if old != new {
+                let key = match flag.2 {
+                    "" => workspace.vault.work_root.to_string_lossy().into_owned(),
+                    key => key.into(),
+                };
                 changes.push(Change {
                     table: flag.1,
-                    key: flag.2.into(),
+                    key,
                     value: Some(Setting::Flag(new)),
                 });
             }
@@ -386,7 +391,7 @@ impl Workspace {
         self.modal = Some(Modal::Settings(SettingsForm {
             section: Section::Look,
             inputs,
-            flags: flags(&self.config),
+            flags: flags(&self.config, self.auto_sync),
             keys: self.config.keys.clone(),
             filter,
             recording: None,
@@ -538,13 +543,21 @@ impl Workspace {
         cx.notify();
     }
 
-    fn apply_config(&mut self, config: Config, cx: &mut Context<Self>) {
+    pub(crate) fn apply_config(&mut self, config: Config, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.config, config);
         self.update_fonts(cx);
         if let Some(problem) = keymap::bind(&self.config, cx).into_iter().next() {
             self.show(problem, cx);
         }
-        if old.sync != self.config.sync {
+        let own = |config: &Config| {
+            let key = self.vault.work_root.to_string_lossy();
+            config.auto_sync.get(&*key).copied()
+        };
+        let chosen = own(&self.config);
+        self.sync_undecided &= chosen.is_none();
+        let auto_sync = chosen.unwrap_or(self.auto_sync);
+        if old.sync != self.config.sync || auto_sync != self.auto_sync {
+            self.auto_sync = auto_sync;
             // The old one finishes what it is doing and ends.
             self.sync = None;
             self.sync_status = None;

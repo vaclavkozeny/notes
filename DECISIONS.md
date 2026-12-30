@@ -198,3 +198,11 @@
 - Počet slov a znaků je bez vlastností na začátku a bez konců řádků, značky Markdownu se do znaků počítají. Slovo
   obsahuje aspoň jedno písmeno nebo číslici. Počítá se na pozadí po krátké pauze v psaní, v úzkém okně se neukazuje.
 - Hodiny probudí aplikaci jednou za minutu.
+
+## Víc složek (2026-12-30)
+
+- Volba automatického syncu je v `config.toml` podle cesty složky, ne v relaci, kterou jde smazat. Výchozí odpověď
+  na dotaz (Enter i Esc) je ruční sync.
+- Když `config.toml` nejde přečíst, sync se sám nespustí. Mohlo by v něm být, že je vypnutý.
+- Přepnutí složky projde stejným uložením a posledním odesláním jako konec aplikace, pak se okno postaví znovu.
+- Vkládání obrázků je všude stejné (`![[…]]`), pro Hugo se zatím nepřizpůsobuje.

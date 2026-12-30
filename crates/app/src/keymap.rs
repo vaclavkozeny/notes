@@ -58,6 +58,7 @@ actions!(
     app,
     [
         QuickOpen,
+        OpenFolder,
         SearchNotes,
         Find,
         FindNext,
@@ -227,6 +228,7 @@ fn entries() -> Vec<Entry> {
         e("find_previous", &["shift-f3"], "", FindPrevious),
         e("find_back", &["shift-enter"], "FindBar", FindBack),
         e("quick_open", &["ctrl-p"], "", QuickOpen),
+        e("open_folder", &["ctrl-shift-o"], "", OpenFolder),
         e("search_notes", &["ctrl-shift-f"], "", SearchNotes),
         e("show_files", &["ctrl-shift-t"], "", ShowFiles),
         e("toggle_sidebar", &["ctrl-shift-l"], "", ToggleSidebar),
@@ -514,6 +516,7 @@ fn label(name: &str) -> &'static str {
         "find_previous" => "Předchozí výskyt",
         "find_back" => "Předchozí výskyt z pole hledání",
         "quick_open" => "Otevřít poznámku",
+        "open_folder" => "Otevřít jinou složku",
         "search_notes" => "Hledat ve všech poznámkách",
         "show_files" => "Přejít na soubory",
         "toggle_sidebar" => "Postranní panel",

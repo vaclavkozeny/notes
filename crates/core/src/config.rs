@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +29,8 @@ pub struct Config {
     /// Folder for new drawings.
     pub drawings: String,
     pub sync: Sync,
+    /// Folder -> whether it synchronizes by itself.
+    pub auto_sync: BTreeMap<String, bool>,
     pub math: Math,
     pub style: Style,
     /// Terminal program with arguments, otherwise a usual one is searched for.
@@ -50,6 +52,7 @@ impl Default for Config {
             tasks: "_todo/tasks".into(),
             drawings: "_graphics/Excalidraw".into(),
             sync: Sync::default(),
+            auto_sync: BTreeMap::new(),
             math: Math::default(),
             style: Style::default(),
             terminal: None,
@@ -147,6 +150,7 @@ impl Style {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Sync {
+    /// For folders without their own choice.
     pub enabled: bool,
     /// Seconds from the last change to a commit.
     pub delay_s: u64,
@@ -166,6 +170,7 @@ impl Default for Sync {
 
 impl Config {
     /// A broken file is reported and replaced by defaults, never overwritten.
+    /// It may say that nothing should be sent, so then nothing is.
     pub fn load() -> (Self, Option<String>) {
         let Some(path) = dir("XDG_CONFIG_HOME", ".config").map(|dir| dir.join("config.toml"))
         else {
@@ -174,17 +179,19 @@ impl Config {
         match fs::read_to_string(&path) {
             Ok(text) => match toml::from_str(&text) {
                 Ok(config) => (config, None),
-                Err(error) => (
-                    Self::default(),
-                    Some(format!("{}: {error}", path.display())),
-                ),
+                Err(error) => (Self::silent(), Some(format!("{}: {error}", path.display()))),
             },
             Err(error) if error.kind() == ErrorKind::NotFound => Default::default(),
-            Err(error) => (
-                Self::default(),
-                Some(format!("{}: {error}", path.display())),
-            ),
+            Err(error) => (Self::silent(), Some(format!("{}: {error}", path.display()))),
         }
+    }
+}
+
+impl Config {
+    fn silent() -> Self {
+        let mut config = Self::default();
+        config.sync.enabled = false;
+        config
     }
 }
 
@@ -271,10 +278,10 @@ fn apply(text: &str, changes: &[Change]) -> Result<(Config, String), String> {
     Ok((config, text))
 }
 
-/// Open tabs and similar; safe to delete.
+/// What was open in one folder.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Session {
+pub struct Folder {
     pub vault: Option<PathBuf>,
     pub tabs: Vec<PathBuf>,
     pub pinned: Vec<PathBuf>,
@@ -284,6 +291,18 @@ pub struct Session {
     pub planner_open: bool,
     /// `month`, `week` or `kanban`.
     pub planner: String,
+    /// The question about synchronization has not been answered.
+    pub sync_undecided: bool,
+}
+
+/// Open tabs and similar; safe to delete.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    #[serde(flatten)]
+    pub current: Folder,
+    /// Other folders, the last used first.
+    pub folders: Vec<Folder>,
     /// How often commands in formulas were used.
     pub math_usage: BTreeMap<String, u32>,
     pub export: ExportChoice,
@@ -315,7 +334,24 @@ impl Default for ExportChoice {
     }
 }
 
+const FOLDERS: usize = 20;
+
 impl Session {
+    /// Puts away the current folder and takes out what is known about `root`.
+    pub fn enter(&mut self, root: &Path) {
+        if self.current.vault.as_deref() == Some(root) {
+            return;
+        }
+        let is_wanted = |folder: &Folder| folder.vault.as_deref() == Some(root);
+        let next = self.folders.iter().position(is_wanted);
+        let next = next.map(|ix| self.folders.remove(ix)).unwrap_or_default();
+        let old = std::mem::replace(&mut self.current, next);
+        if old.vault.is_some() {
+            self.folders.insert(0, old);
+            self.folders.truncate(FOLDERS);
+        }
+    }
+
     pub fn load() -> Self {
         session_path()
             .and_then(|path| fs::read_to_string(path).ok())
@@ -356,6 +392,33 @@ mod tests {
         assert_eq!(config.autosave_ms, 1000);
         assert_eq!(config.keys["save"], "ctrl-s");
         assert!(toml::from_str::<Config>("fontsize = 18").is_err());
+    }
+
+    #[test]
+    fn folders_are_remembered() {
+        // Written by a version that knew only one.
+        let text = "vault = \"/a\"\ntabs = [\"/a/x.md\"]\n[math_usage]\nalpha = 2\n";
+        let mut session: Session = toml::from_str(text).unwrap();
+        session.enter(Path::new("/b"));
+        assert_eq!(session.current, Folder::default());
+        session.current.vault = Some("/b".into());
+        let text = toml::to_string(&session).unwrap();
+        assert_eq!(toml::from_str::<Session>(&text).unwrap(), session);
+        session.enter(Path::new("/a"));
+        assert_eq!(session.current.tabs, [Path::new("/a/x.md")]);
+        assert_eq!(session.folders.len(), 1);
+        assert_eq!(session.math_usage["alpha"], 2);
+    }
+
+    #[test]
+    fn folders_can_choose_synchronization() {
+        let change = Change {
+            table: "auto_sync",
+            key: "/home/a/můj web/content".into(),
+            value: Some(Setting::Flag(false)),
+        };
+        let (config, _) = apply("[sync]\ndelay_s = 30\n", &[change]).unwrap();
+        assert!(!config.auto_sync["/home/a/můj web/content"]);
     }
 
     #[test]

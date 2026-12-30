@@ -21,6 +21,8 @@ pub type WorkTreeLock = Arc<RwLock<()>>;
 
 #[derive(Debug, Clone)]
 pub struct Options {
+    /// Otherwise git is touched only by `sync_now`.
+    pub automatic: bool,
     /// Commit after this long without a change…
     pub delay: Duration,
     /// …but at the latest this long after the first one.
@@ -32,6 +34,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            automatic: true,
             delay: Duration::from_secs(60),
             max_delay: Duration::from_secs(600),
             max_file_size: 50 * 1024 * 1024,
@@ -162,7 +165,8 @@ impl Worker {
     fn run(mut self, commands: Receiver<Command>) {
         self.cycle(Reason::Start);
         loop {
-            let command = match self.schedule.next() {
+            let next = self.schedule.next().filter(|_| self.options.automatic);
+            let command = match next {
                 Some(at) => commands.recv_timeout(at.saturating_duration_since(Instant::now())),
                 None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
@@ -170,7 +174,9 @@ impl Worker {
                 Ok(Command::Changed) => self.on_change(),
                 Ok(Command::Sync) => self.cycle(Reason::Manual),
                 Ok(Command::Close(done)) => {
-                    self.cycle(Reason::Close);
+                    if self.options.automatic {
+                        self.cycle(Reason::Close);
+                    }
                     let _ = done.send(());
                     return;
                 }
@@ -265,6 +271,9 @@ impl Worker {
     fn synchronize(&mut self, reason: Reason) -> Result<State, Error> {
         let repository = Repository::open(&self.work_root, self.interrupt.clone())?;
         self.status.root = Some(repository.root.clone());
+        if reason == Reason::Start && !self.options.automatic {
+            return self.look(&repository);
+        }
         repository.check_untouched()?;
 
         if reason == Reason::Start {
@@ -333,6 +342,23 @@ impl Worker {
             return Err(Error::Rejected);
         }
         Ok(if self.schedule.has_changes() {
+            State::Pending
+        } else {
+            State::Synced
+        })
+    }
+
+    /// Finds out the state without the network and without any change.
+    fn look(&mut self, repository: &Repository) -> Result<State, Error> {
+        if repository.has_changes()? {
+            self.schedule.changed(Instant::now());
+        }
+        let is_ahead = match repository.upstream() {
+            Some(_) => repository.distance()?.ahead > 0,
+            None => return Ok(State::LocalOnly),
+        };
+        self.status.last_push = repository.last_push();
+        Ok(if is_ahead || self.schedule.has_changes() {
             State::Pending
         } else {
             State::Synced

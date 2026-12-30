@@ -241,6 +241,33 @@ fn start_leaves_fresh_changes_for_later() {
 }
 
 #[test]
+fn manual_mode_waits_for_a_request() {
+    let world = World::new();
+    world.push_theirs("vault/cizí.md", "cizí\n");
+    fs::write(world.note(), "rozepsané\n").unwrap();
+    let before = (world.head("ours"), world.head("remote.git"));
+    let manual = || Options {
+        automatic: false,
+        delay: Duration::from_millis(50),
+        max_delay: Duration::from_millis(50),
+        ..Options::default()
+    };
+    let running = world.start_with(manual());
+    assert_eq!(running.settle().state, State::Pending);
+    running.engine.changed();
+    std::thread::sleep(Duration::from_millis(500));
+    running.close();
+    assert_eq!((world.head("ours"), world.head("remote.git")), before);
+
+    let running = world.start_with(manual());
+    running.engine.sync_now();
+    running.wait(&State::Synced);
+    assert_ne!(world.head("remote.git"), before.1);
+    assert_eq!(world.head("ours"), world.head("remote.git"));
+    running.close();
+}
+
+#[test]
 fn offline_commits_locally_and_pushes_later() {
     let world = World::new();
     world.toggle("offline", true);

@@ -11,14 +11,14 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     App, ClickEvent, Context, Entity, EntityId, FocusHandle, Focusable, MouseButton,
-    MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Subscription, Window,
+    MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Subscription, Task, Window,
     anchored, deferred, div, prelude::*, px,
 };
 use jiff::ZonedDateTime;
 use notes_core::appearance::Appearance;
 use notes_core::attachments;
 use notes_core::categories::Categories;
-use notes_core::config::{APP_NAME, Config, ExportChoice, Session};
+use notes_core::config::{APP_NAME, Config, ExportChoice, Folder, Session};
 use notes_core::disk::{self, Fingerprint, SaveError};
 use notes_core::links::{self, LinkIndex, RenamePlan};
 use notes_core::tasks::{Fields, Index};
@@ -32,6 +32,7 @@ use crate::document::{self, Conflict, DiskChange, DiskState, Document, Loaded, V
 use crate::editor::{Editor, Fonts, Look};
 use crate::embeds::{self, FindBar, PendingImages};
 use crate::export_view::{self, ExportForm, ExportResult};
+use crate::folders;
 use crate::keymap::*;
 use crate::math_commands;
 use crate::media::Media;
@@ -94,6 +95,10 @@ pub(crate) enum Modal {
     Exporting(Arc<AtomicBool>),
     Exported(ExportResult),
     SyncLog,
+    /// Recently opened ones.
+    Folders(Vec<PathBuf>),
+    /// A repository opened for the first time.
+    AskSync,
     /// The last commit and push are running.
     Closing,
 }
@@ -127,8 +132,17 @@ pub struct Workspace {
     pub(crate) modal_focus: FocusHandle,
     pub(crate) sync: Option<Engine>,
     pub(crate) sync_status: Option<Status>,
+    /// Ends with the engine, so an old one cannot report any more.
+    sync_updates: Option<Task<()>>,
+    /// Whether this folder is committed and pushed by itself.
+    pub(crate) auto_sync: bool,
+    pub(crate) sync_undecided: bool,
+    /// Other folders known from before.
+    pub(crate) folders: Vec<Folder>,
+    /// Opens instead of the end of the application.
+    pub(crate) next: Option<Vault>,
     pub(crate) work_tree: WorkTreeLock,
-    closing: bool,
+    pub(crate) closing: bool,
     _watcher: Option<Watcher>,
     _subscriptions: Vec<Subscription>,
     pub(crate) media: Rc<Media>,
@@ -150,7 +164,7 @@ impl Workspace {
     pub fn new(
         vault: Vault,
         config: Config,
-        session: Session,
+        mut session: Session,
         problems: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -158,12 +172,9 @@ impl Workspace {
         let vault = Arc::new(vault);
         let root = vault.work_root.clone();
         let (fonts, ui_fonts) = fonts(&config);
-        let session = if session.vault.as_ref() == Some(&root) {
-            session
-        } else {
-            Session::default()
-        };
-        let expanded: HashSet<PathBuf> = session.expanded.iter().cloned().collect();
+        session.enter(&root);
+        let auto_sync = folders::auto_sync(&config, &session.current, &root);
+        let expanded: HashSet<PathBuf> = session.current.expanded.iter().cloned().collect();
         let tree = cx.new(|cx| Tree::new(root.clone(), expanded, cx));
         let search = cx.new(|cx| SearchPanel::new(root.clone(), ui_fonts.clone(), cx));
         let planner = cx.new(|cx| Planner::new(ui_fonts.clone(), cx));
@@ -213,6 +224,11 @@ impl Workspace {
             modal_focus: cx.focus_handle(),
             sync: None,
             sync_status: None,
+            sync_updates: None,
+            auto_sync: auto_sync == Some(true),
+            sync_undecided: auto_sync.is_none(),
+            folders: std::mem::take(&mut session.folders),
+            next: None,
             work_tree: WorkTreeLock::default(),
             closing: false,
             _watcher: None,
@@ -247,14 +263,18 @@ impl Workspace {
         this.start_sync(cx);
         this.watch(cx);
         this.rescan(cx);
-        let mode = Mode::from_name(&session.planner);
-        if session.planner_open {
+        let mode = Mode::from_name(&session.current.planner);
+        if session.current.planner_open {
             this.show_planner(mode, window, cx);
         } else if let Some(mode) = mode {
             this.planner
                 .update(cx, |planner, cx| planner.show(mode, cx));
         }
-        this.restore(session, window, cx);
+        this.restore(session.current, window, cx);
+        if this.sync_undecided {
+            this.modal = Some(Modal::AskSync);
+            this.modal_focus.focus(window, cx);
+        }
         this
     }
 
@@ -274,10 +294,8 @@ impl Workspace {
 
     pub(crate) fn start_sync(&mut self, cx: &mut Context<Self>) {
         let config = &self.config.sync;
-        if !config.enabled {
-            return;
-        }
         let options = Options {
+            automatic: self.auto_sync,
             delay: Duration::from_secs(config.delay_s),
             max_delay: Duration::from_secs(config.max_delay_s),
             ..Options::default()
@@ -295,7 +313,7 @@ impl Workspace {
             Ok(engine) => self.sync = Some(engine),
             Err(error) => return self.show(format!("Synchronizace neběží: {error}"), cx),
         }
-        cx.spawn(async move |this, cx| {
+        self.sync_updates = Some(cx.spawn(async move |this, cx| {
             while let Some(status) = receiver.next().await {
                 let result = this.update(cx, |this, cx| {
                     this.sync_status = Some(status);
@@ -305,8 +323,7 @@ impl Workspace {
                     return;
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     pub(crate) fn files_changed(&self) {
@@ -315,8 +332,15 @@ impl Workspace {
         }
     }
 
-    fn sync_now(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_now(&mut self, cx: &mut Context<Self>) {
         self.flush_all(cx);
+        // The end waits for it even if it has not started yet.
+        if let Some(status) = &mut self.sync_status
+            && status.state != State::Off
+        {
+            status.state = State::Running;
+            cx.notify();
+        }
         if let Some(sync) = &self.sync {
             sync.sync_now();
         }
@@ -928,7 +952,7 @@ impl Workspace {
 
     // Session and quitting.
 
-    fn restore(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+    fn restore(&mut self, session: Folder, window: &mut Window, cx: &mut Context<Self>) {
         let read = cx.background_executor().spawn(async move {
             let texts: Vec<_> = session
                 .tabs
@@ -961,16 +985,20 @@ impl Workspace {
                     if show_planner {
                         this.show_planner(None, window, cx);
                     }
+                    if this.modal.is_some() {
+                        this.modal_focus.focus(window, cx);
+                    }
                 }
+                this.save_session(cx);
             });
         })
         .detach();
     }
 
-    fn save_session(&self, cx: &App) {
+    pub(crate) fn session(&self, cx: &App) -> Session {
         let mut expanded: Vec<_> = self.tree.read(cx).expanded.iter().cloned().collect();
         expanded.sort();
-        let session = Session {
+        let current = Folder {
             vault: Some(self.vault.work_root.clone()),
             tabs: self.documents.iter().map(|d| d.path.clone()).collect(),
             pinned: (self.documents.iter())
@@ -981,20 +1009,29 @@ impl Workspace {
             expanded,
             planner_open: self.planner.read(cx).visible,
             planner: self.planner.read(cx).mode.name().into(),
+            sync_undecided: self.sync_undecided,
+        };
+        Session {
+            current,
+            folders: self.folders.clone(),
             math_usage: self.media.math_usage().clone().into_iter().collect(),
             export: self.export.clone(),
-        };
-        if let Err(error) = session.save() {
+        }
+    }
+
+    pub(crate) fn save_session(&self, cx: &App) {
+        if let Err(error) = self.session(cx).save() {
             eprintln!("session was not saved: {error}");
         }
     }
 
     /// Returns whether the window may close.
-    fn try_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn try_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.closing {
             // The second request does not want to wait.
             return true;
         }
+        self.next = None;
         if !self.flush_all(cx) {
             self.modal = Some(Modal::ConfirmDiscard(None));
             self.modal_focus.focus(window, cx);
@@ -1012,7 +1049,9 @@ impl Workspace {
             .sync_status
             .as_ref()
             .is_none_or(|status| status.state != State::Off);
-        let Some(sync) = self.sync.as_ref().filter(|_| is_repository) else {
+        let is_running = (self.sync_status.as_ref()).is_some_and(|s| s.state == State::Running);
+        let is_needed = is_repository && (self.auto_sync || is_running);
+        let Some(sync) = self.sync.as_ref().filter(|_| is_needed) else {
             return true;
         };
         self.closing = true;
@@ -1021,9 +1060,9 @@ impl Workspace {
             // The commit itself is not limited, but something could get stuck.
             let _ = done.recv_timeout(CLOSING_LIMIT * 4);
         });
-        cx.spawn(async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             wait.await;
-            cx.update(|cx| cx.quit());
+            let _ = this.update_in(cx, |this, window, cx| this.leave(window, cx));
         })
         .detach();
         self.modal = Some(Modal::Closing);
@@ -1187,10 +1226,12 @@ impl Workspace {
             }
             Some(Modal::ConfirmDiscard(None)) => {
                 if self.finish(window, cx) {
-                    cx.quit();
+                    self.leave(window, cx);
                 }
             }
-            Some(Modal::Closing) => cx.quit(),
+            Some(Modal::Closing) => self.leave(window, cx),
+            Some(Modal::Folders(_)) => self.pick_folder(window, cx),
+            Some(Modal::AskSync) => self.answer_sync(false, window, cx),
             Some(Modal::ConfirmFolder(pending)) => {
                 self.focus_editor(window, cx);
                 match std::fs::create_dir_all(&pending.dir) {
@@ -1391,6 +1432,10 @@ impl Workspace {
         if self.closing {
             return;
         }
+        if matches!(self.modal, Some(Modal::AskSync)) {
+            return self.answer_sync(false, window, cx);
+        }
+        self.next = None;
         if self.modal.is_none() && self.find.is_some() {
             self.close_find(cx);
         }
@@ -1732,7 +1777,7 @@ impl Workspace {
             .children(position)
             .children(state)
             .children(self.sync_status.as_ref().and_then(|status| {
-                let (text, text_color) = sync_view::summary(status)?;
+                let (text, text_color) = sync_view::summary(status, self.auto_sync)?;
                 Some(
                     div()
                         .id("sync")
@@ -1747,6 +1792,12 @@ impl Workspace {
                         })),
                 )
             }))
+            // Behind the text, so that it stays in place when the text changes.
+            .children(
+                (self.sync_status.as_ref())
+                    .filter(|status| !matches!(status.state, State::Off | State::Starting))
+                    .map(|_| self.render_sync_switch(cx)),
+            )
             .child(
                 div()
                     .flex_none()
@@ -1820,6 +1871,7 @@ impl Workspace {
                 Sidebar::Files => self.tree.clone().into_any_element(),
                 Sidebar::Search => self.search.clone().into_any_element(),
             }))
+            .child(self.render_folder(cx))
     }
 
     fn render_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -1919,6 +1971,8 @@ impl Workspace {
                 ))
                 .into_any_element(),
             Modal::Exported(result) => self.render_exported(result, cx),
+            Modal::Folders(paths) => self.render_folders(paths, cx),
+            Modal::AskSync => self.render_ask_sync(cx),
             Modal::SyncLog => {
                 let status = self.sync_status.as_ref()?;
                 ui::dialog("Synchronizace")
@@ -1941,10 +1995,10 @@ impl Workspace {
                     .into_any_element()
             }
             Modal::Closing => ui::dialog("Ukládám do gitu…")
-                .child("Okno se zavře samo, nejpozději za pár sekund. Co se nestihne odeslat, odejde příště.")
+                .child("Dokončí se to samo, nejpozději za pár sekund. Co se nestihne odeslat, odejde příště.")
                 .child(div().flex().justify_end().child(
-                    ui::button("quit-now", "Zavřít hned")
-                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.quit())),
+                    ui::button("quit-now", "Nečekat")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.leave(window, cx))),
                 ))
                 .into_any_element(),
             Modal::ConfirmDiscard(_) => ui::dialog("Zahodit neuložené změny?")
@@ -2108,6 +2162,9 @@ impl Render for Workspace {
             .when(!has_modal, |div| {
                 div.on_action(
                     cx.listener(|this, _: &QuickOpen, window, cx| this.quick_open(window, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &OpenFolder, window, cx| this.show_folders(window, cx)),
                 )
                 .on_action(cx.listener(|this, _: &SearchNotes, window, cx| {
                     this.show_sidebar(Sidebar::Search, window, cx)

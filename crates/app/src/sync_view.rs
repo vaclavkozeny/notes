@@ -25,10 +25,12 @@ const TERMINALS: &[&str] = &[
 ];
 
 /// Text for the status bar and its color. Nothing without a repository.
-pub fn summary(status: &Status) -> Option<(String, u32)> {
+pub fn summary(status: &Status, automatic: bool) -> Option<(String, u32)> {
     let last = status.last_push.map(time).unwrap_or_default();
     let (text, color) = match &status.state {
         State::Starting | State::Off => return None,
+        State::Synced if !automatic => ("odesláno".into(), theme::MUTED),
+        State::Pending if !automatic => ("neodeslané změny".into(), theme::GOLD),
         State::Synced => (format!("synchronizováno {last}"), theme::MUTED),
         State::Pending => (format!("čeká na sync, naposledy {last}"), theme::MUTED),
         State::Running => ("synchronizuji…".into(), theme::MUTED),

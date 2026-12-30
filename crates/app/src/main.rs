@@ -7,6 +7,7 @@ mod document;
 mod editor;
 mod embeds;
 mod export_view;
+mod folders;
 mod keymap;
 mod math;
 mod math_commands;
@@ -39,7 +40,7 @@ fn main() {
     let session = Session::load();
     let argument = std::env::args_os().nth(1).map(PathBuf::from);
     let chosen = argument.or_else(|| config.vault.clone());
-    let vault = match (&chosen, &session.vault) {
+    let vault = match (&chosen, &session.current.vault) {
         (Some(path), _) => match Vault::open(path) {
             Ok(vault) => Some(vault),
             Err(error) => {
