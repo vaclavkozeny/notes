@@ -587,6 +587,8 @@ impl Workspace {
         let fonts = self.ui_fonts.clone();
         self.search
             .update(cx, |search, cx| search.set_fonts(fonts.clone(), cx));
+        self.git
+            .update(cx, |git, cx| git.set_fonts(fonts.clone(), cx));
         self.planner
             .update(cx, |planner, cx| planner.set_fonts(fonts.clone(), cx));
         if let Some(find) = &self.find {

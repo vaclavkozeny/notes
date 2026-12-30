@@ -8,6 +8,7 @@ mod editor;
 mod embeds;
 mod export_view;
 mod folders;
+mod git_panel;
 mod keymap;
 mod math;
 mod math_commands;

@@ -74,6 +74,7 @@ icons![
     "minus",
     "pin",
     "panel-left",
+    "git-branch",
     "text-align-start",
     "text-align-center",
     "text-align-end",

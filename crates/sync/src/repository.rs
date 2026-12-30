@@ -1,6 +1,6 @@
 //! Git operations the synchronization consists of.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::command::{Failure, Git, Interrupt, Kind};
+use crate::diff::{FileChange, FileState};
 
 const NETWORK_LIMIT: Duration = Duration::from_secs(120);
 
@@ -145,9 +146,68 @@ impl Repository {
         Ok(self.changes()?.iter().any(Change::is_ours))
     }
 
+    /// The same files that a commit would take, each of them once.
+    pub fn changed_files(&self) -> Result<Vec<FileChange>, Error> {
+        let mut files: BTreeMap<PathBuf, FileState> = BTreeMap::new();
+        for change in self.changes()?.into_iter().filter(Change::is_ours) {
+            files
+                .entry(change.path)
+                // Deleted in the index, but on the disk again.
+                .and_modify(|state| *state = FileState::Modified)
+                .or_insert(change.state);
+        }
+        let files = files.into_iter();
+        Ok(files
+            .map(|(path, state)| FileChange { path, state })
+            .collect())
+    }
+
+    /// The last commit, or an empty tree before the first one.
+    fn last_tree(&self) -> Result<String, Error> {
+        if self
+            .git
+            .local(&["rev-parse", "-q", "--verify", "HEAD"])
+            .is_ok()
+        {
+            return Ok("HEAD".into());
+        }
+        let hash = self.git.local(&["hash-object", "-t", "tree", "--stdin"])?;
+        Ok(hash.trim().to_owned())
+    }
+
+    /// Between the last commit and the disk. `None` when git does not know the
+    /// file at all.
+    pub fn diff(&self, path: &Path) -> Result<Option<String>, Error> {
+        let git = |options: &[&str], object: OsString| {
+            let mut args: Vec<OsString> = options.iter().map(OsString::from).collect();
+            args.extend([object, "--".into(), path.into()]);
+            self.git.local(&args)
+        };
+        let tree = self.last_tree()?;
+        let mut object = OsString::from(&tree);
+        let is_in_index = !git(&["ls-files"], "--full-name".into())?.is_empty();
+        if !is_in_index && self.root.join(path).symlink_metadata().is_ok() {
+            if git(&["ls-tree", "--name-only"], object.clone())?.is_empty() {
+                return Ok(None);
+            }
+            // Without the index, git would take the file for a deleted one.
+            object.push(":");
+            object.push(path);
+        }
+        let options = [
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--unified=3",
+        ];
+        Ok(Some(git(&options, object)?))
+    }
+
     /// Commits everything that changed in the work root and nothing else, even
-    /// if something outside is staged.
-    pub fn commit(&self, max_size: u64) -> Result<Committed, Error> {
+    /// if something outside is staged. Without a message it gets the time.
+    pub fn commit(&self, max_size: u64, message: Option<&str>) -> Result<Committed, Error> {
         let mut result = Committed::default();
         let mut paths = BTreeSet::new();
         for change in self.changes()?.into_iter().filter(Change::is_ours) {
@@ -174,11 +234,11 @@ impl Repository {
             return Ok(result);
         }
         result.files = staged.len();
-        let message = format!(
-            "notes: {} ({} souborů)",
-            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M"),
-            staged.len()
-        );
+        let message = message.map(str::to_owned).unwrap_or_else(|| {
+            let now = jiff::ZonedDateTime::now();
+            let time = now.strftime("%Y-%m-%d %H:%M");
+            format!("notes: {time} ({} souborů)", staged.len())
+        });
         let commit = [&["commit", "-q", "-m", &message, "--only"][..], &from_input].concat();
         self.git.run(Kind::Local, &commit, &join(&staged))?;
         Ok(result)
@@ -313,6 +373,7 @@ impl Repository {
 struct Change {
     path: PathBuf,
     staged: bool,
+    state: FileState,
 }
 
 impl Change {
@@ -330,14 +391,22 @@ fn parse_status(text: &str) -> Vec<Change> {
     text.split('\0')
         .filter_map(|record| {
             let (kind, rest) = record.split_once(' ')?;
-            let (path, staged) = match kind {
-                "1" => (rest.splitn(8, ' ').nth(7)?, !rest.starts_with('.')),
-                "?" => (rest, false),
+            let (path, staged, state) = match kind {
+                "1" => {
+                    let state = match rest.get(..2)? {
+                        letters if letters.contains('D') => FileState::Deleted,
+                        letters if letters.starts_with('A') => FileState::Added,
+                        _ => FileState::Modified,
+                    };
+                    (rest.splitn(8, ' ').nth(7)?, !rest.starts_with('.'), state)
+                }
+                "?" => (rest, false, FileState::Added),
                 _ => return None,
             };
             Some(Change {
                 path: path.into(),
                 staged,
+                state,
             })
         })
         .collect()

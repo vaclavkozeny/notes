@@ -58,7 +58,8 @@ devenv shell -- tests              # také: build, check, lint, nix-build-gentle
 | V, R, D, O, A, L, T v kresbě | výběr, obdélník, kosočtverec, elipsa, šipka, čára, text | `tool_select`, `tool_rectangle`, `tool_diamond`, `tool_ellipse`, `tool_arrow`, `tool_line`, `tool_text` |
 | Ctrl+D, G, F v kresbě | duplikovat, mřížka, zobrazit vše | `duplicate`, `toggle_grid`, `zoom_fit` |
 | Ctrl+šipka nahoru/dolů, s Shiftem | vrstva výš/níž, úplně nahoru/dolů | `forward`, `backward`, `to_front`, `to_back` |
-| Ctrl+Shift+S | synchronizovat hned | `sync_now` |
+| Ctrl+Shift+S | synchronizovat hned, při ruční synchronizaci napsat zprávu commitu | `sync_now` |
+| Ctrl+Shift+G | změny v gitu | `show_git` |
 | Ctrl+Shift+O | otevřít jinou složku | `open_folder` |
 | F2, Delete ve stromu | přejmenovat, přesunout do koše | `rename`, `trash` |
 | Ctrl+, | nastavení | `show_settings` |
@@ -79,8 +80,12 @@ pod stromem souborů, který se ukáže, když je v tabulce kurzor. Zdrojový te
 Jinou složku otevře její název dole ve stromu nebo Ctrl+Shift+O. Každá si pamatuje své záložky a to, jestli se
 synchronizuje sama. Na to se aplikace zeptá, když složku v gitovém repozitáři otevře poprvé, a dokud nedostane odpověď,
 nic neodesílá. Přepínač je i ve spodní liště. Při ruční synchronizaci aplikace sama necommituje, nestahuje ani
-neodesílá, všechno najednou udělá Ctrl+Shift+S nebo ikona mraku. Commitují se jen změny v otevřené složce, push ale
-odešle i dřívější neodeslané commity celé větve.
+neodesílá. Ctrl+Shift+S nebo ikona mraku otevře panel Git, kde napíšeš zprávu a Enter všechno commitne a odešle. Bez
+zprávy má commit datum a čas. Commitují se jen změny v otevřené složce, push ale odešle i dřívější neodeslané commity
+celé větve.
+
+Panel Git ukazuje soubory změněné od posledního commitu (A nový, M upravený, D smazaný). Klik nebo šipky nahoru a dolů
+otevřou jejich změny na místě poznámky, Esc je zavře.
 
 Barvu složky a ikonu složky nebo souboru nastavíš pravým tlačítkem ve stromu.
 

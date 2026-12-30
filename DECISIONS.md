@@ -218,3 +218,11 @@
   z lišty záložek.
 - Znak napsaný přes vybraný text ho obalí: `*`, `_`, `` ` ``, `~`, `$` a závorky, i zavírací. Text zůstane vybraný,
   takže tučné písmo vznikne dvojím stisknutím `*`. Ve vzorcích obalují jen závorky, `$`, `_` a `^`.
+
+## Panel Git (2026-12-30)
+
+- Commitují se vždy všechny změny v otevřené složce, soubory jednotlivě vybrat nejde. Panel ukazuje stejný seznam, jaký
+  commit vezme, soubory nad 50 MB se ale vynechají až při commitu.
+- Zpráva je jednořádková. Když commit neprojde, zůstane v poli.
+- Diff je proti poslednímu commitu, ne proti indexu, a jen ke čtení. Soubory nad 2 MB se neporovnávají.
+- Automatický sync se nezměnil. Zprávu jde napsat i při něm, jen musí předběhnout jeho vlastní commit.

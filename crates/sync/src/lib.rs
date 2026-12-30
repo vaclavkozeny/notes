@@ -4,9 +4,11 @@
 //! touch a repository in the middle of a merge or a rebase.
 
 mod command;
+mod diff;
 mod engine;
 mod repository;
 mod schedule;
 
+pub use diff::{Changes, Diff, DiffLine, FileChange, FileState, changes, diff};
 pub use engine::{Engine, Options, State, Status, WorkTreeLock};
 pub use repository::Blocked;

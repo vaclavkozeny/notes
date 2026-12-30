@@ -206,6 +206,7 @@ impl Workspace {
             self.sidebar_visible = false;
         }
         self.message = None;
+        self.git.update(cx, |git, cx| git.close_diff(cx));
         self.planner.update(cx, |planner, cx| {
             planner.visible = true;
             let mode = mode.unwrap_or(planner.mode);

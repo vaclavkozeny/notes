@@ -8,7 +8,9 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use notes_sync::{Blocked, Engine, Options, State, Status, WorkTreeLock};
+use notes_sync::{
+    Blocked, Diff, DiffLine, Engine, FileState, Options, State, Status, WorkTreeLock,
+};
 use tempfile::TempDir;
 
 const SSH: &str = r#"#!/bin/sh
@@ -260,11 +262,117 @@ fn manual_mode_waits_for_a_request() {
     assert_eq!((world.head("ours"), world.head("remote.git")), before);
 
     let running = world.start_with(manual());
-    running.engine.sync_now();
+    running.engine.sync_now("");
     running.wait(&State::Synced);
     assert_ne!(world.head("remote.git"), before.1);
     assert_eq!(world.head("ours"), world.head("remote.git"));
     running.close();
+}
+
+#[test]
+fn a_commit_has_the_message_of_the_user() {
+    let world = World::new();
+    let ours = world.path("ours");
+    let running = world.start_with(Options {
+        automatic: false,
+        ..Options::default()
+    });
+    assert_eq!(running.settle().state, State::Synced);
+    for message in ["  -m \"zpráva\" #1\n", ""] {
+        fs::write(world.note(), format!("text {message}\n")).unwrap();
+        running.engine.sync_now(message);
+        let status = running.wait(&State::Synced);
+        let subject = git(&ours, &["log", "-1", "--format=%s"]);
+        if message.is_empty() {
+            assert!(subject.starts_with("notes: 20"), "{subject}");
+            assert_eq!(status.commits, 2);
+        } else {
+            assert_eq!(subject, message.trim());
+            assert_eq!(status.commits, 1);
+        }
+    }
+    // Without a change there is no commit.
+    running.engine.sync_now("nic");
+    assert_eq!(running.wait(&State::Synced).commits, 2);
+    assert_eq!(world.head("ours"), world.head("remote.git"));
+}
+
+#[test]
+fn changes_since_the_last_commit() {
+    let world = World::new();
+    let ours = world.path("ours");
+    let vault = ours.join("vault");
+    fs::write(vault.join("pryč.md"), "x\n").unwrap();
+    fs::write(vault.join("znovu.md"), "staré\n").unwrap();
+    git(&ours, &["add", "-A"]);
+    git(&ours, &["commit", "-qm", "druhý"]);
+    fs::write(world.note(), "jedna\ndvě\n").unwrap();
+    fs::write(ours.join("outside.txt"), "jinde\n").unwrap();
+    fs::write(vault.join("nová [1].md"), "nová\n").unwrap();
+    fs::write(vault.join("obr.png"), [0, 1, 2]).unwrap();
+    fs::remove_file(vault.join("pryč.md")).unwrap();
+    // Out of the index, but still on the disk.
+    git(&ours, &["rm", "-q", "--cached", "vault/znovu.md"]);
+    fs::write(vault.join("znovu.md"), "nové\n").unwrap();
+    let before = git(&ours, &["status", "--porcelain"]);
+
+    let changes = notes_sync::changes(&vault).unwrap();
+    assert_eq!(changes.root, ours.canonicalize().unwrap());
+    let files: Vec<_> = (changes.files.iter())
+        .map(|file| (file.path.to_str().unwrap(), file.state))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("vault/Poznámka č. 1.md", FileState::Modified),
+            ("vault/nová [1].md", FileState::Added),
+            ("vault/obr.png", FileState::Added),
+            ("vault/pryč.md", FileState::Deleted),
+            ("vault/znovu.md", FileState::Modified),
+        ]
+    );
+    let diff = |path: &str| notes_sync::diff(&vault, Path::new(path)).unwrap();
+    let text = |lines| Diff::Text {
+        lines,
+        is_cut: false,
+    };
+    assert_eq!(
+        diff("vault/Poznámka č. 1.md"),
+        text(vec![
+            DiffLine::Same(1, "jedna".into()),
+            DiffLine::Added(2, "dvě".into())
+        ])
+    );
+    assert_eq!(
+        diff("vault/nová [1].md"),
+        text(vec![DiffLine::Added(1, "nová".into())])
+    );
+    assert_eq!(diff("vault/obr.png"), Diff::Binary);
+    assert_eq!(
+        diff("vault/pryč.md"),
+        text(vec![DiffLine::Removed(1, "x".into())])
+    );
+    assert_eq!(
+        diff("vault/znovu.md"),
+        text(vec![
+            DiffLine::Removed(1, "staré".into()),
+            DiffLine::Added(1, "nové".into())
+        ])
+    );
+    assert_eq!(git(&ours, &["status", "--porcelain"]), before);
+
+    // Before the first commit and without a repository.
+    git(world.dir.path(), &["init", "-q", "empty"]);
+    let empty = world.path("empty");
+    fs::write(empty.join("a.md"), "a\n").unwrap();
+    git(&empty, &["add", "a.md"]);
+    assert_eq!(notes_sync::changes(&empty).unwrap().files.len(), 1);
+    assert_eq!(
+        notes_sync::diff(&empty, Path::new("a.md")).unwrap(),
+        text(vec![DiffLine::Added(1, "a".into())])
+    );
+    fs::rename(empty.join(".git"), world.path("away")).unwrap();
+    assert!(notes_sync::changes(&empty).unwrap().files.is_empty());
 }
 
 #[test]
@@ -281,7 +389,7 @@ fn offline_commits_locally_and_pushes_later() {
     assert_eq!(world.head("remote.git"), remote);
 
     world.toggle("offline", false);
-    running.engine.sync_now();
+    running.engine.sync_now("");
     running.wait(&State::Synced);
     assert_eq!(world.head("ours"), world.head("remote.git"));
 }
@@ -374,7 +482,7 @@ fn unfinished_merge_is_not_touched() {
     let running = world.start();
     let expected = State::Blocked(Blocked::InProgress("merge"));
     assert_eq!(running.settle().state, expected);
-    running.engine.sync_now();
+    running.engine.sync_now("");
     assert_eq!(running.settle().state, expected);
     running.close();
     assert_eq!(git(&ours, &["status", "--porcelain"]), status);
@@ -492,7 +600,7 @@ fn files_are_not_replaced_while_someone_reads_them() {
     running.wait(&State::Synced);
     world.push_theirs("vault/other.md", "od nich\n");
     let guard = running.lock.read().unwrap();
-    running.engine.sync_now();
+    running.engine.sync_now("");
     std::thread::sleep(Duration::from_millis(500));
     assert!(!world.path("ours/vault/other.md").exists());
     drop(guard);

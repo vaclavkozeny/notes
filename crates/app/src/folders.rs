@@ -274,7 +274,9 @@ impl Workspace {
                 bar.child(
                     button("send")
                         .child(icon("cloud-upload", 15., color(theme::SUBTLE)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.sync_now(cx))),
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.request_sync(window, cx)
+                        })),
                 )
             })
             .child(

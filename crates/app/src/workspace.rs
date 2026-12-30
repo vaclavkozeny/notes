@@ -33,6 +33,7 @@ use crate::editor::{Editor, Fonts, Look};
 use crate::embeds::{self, FindBar, PendingImages};
 use crate::export_view::{self, ExportForm, ExportResult};
 use crate::folders;
+use crate::git_panel::GitPanel;
 use crate::keymap::*;
 use crate::math_commands;
 use crate::media::Media;
@@ -58,9 +59,10 @@ const SMALLEST_TAB: f32 = 72.;
 const CLOSING_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Sidebar {
+pub(crate) enum Sidebar {
     Files,
     Search,
+    Git,
 }
 
 pub(crate) enum Prompt {
@@ -118,7 +120,8 @@ pub struct Workspace {
     recent: Vec<PathBuf>,
     tree: Entity<Tree>,
     pub(crate) search: Entity<SearchPanel>,
-    sidebar: Sidebar,
+    pub(crate) git: Entity<GitPanel>,
+    pub(crate) sidebar: Sidebar,
     pub(crate) sidebar_visible: bool,
     pub(crate) narrow: bool,
     pub(crate) modal: Option<Modal>,
@@ -178,6 +181,7 @@ impl Workspace {
         let expanded: HashSet<PathBuf> = session.current.expanded.iter().cloned().collect();
         let tree = cx.new(|cx| Tree::new(root.clone(), expanded, cx));
         let search = cx.new(|cx| SearchPanel::new(root.clone(), ui_fonts.clone(), cx));
+        let git = cx.new(|cx| GitPanel::new(root.clone(), ui_fonts.clone(), cx));
         let planner = cx.new(|cx| Planner::new(ui_fonts.clone(), cx));
         let (task_jobs, jobs) = mpsc::unbounded();
         Self::start_task_jobs(jobs, cx);
@@ -185,6 +189,7 @@ impl Workspace {
             cx.subscribe_in(&planner, window, Self::on_planner_event),
             cx.subscribe_in(&tree, window, Self::on_tree_event),
             cx.subscribe_in(&search, window, Self::on_search_event),
+            cx.subscribe_in(&git, window, Self::on_git_event),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     // The watcher may have missed something.
@@ -213,6 +218,7 @@ impl Workspace {
             recent: Vec::new(),
             tree,
             search,
+            git,
             sidebar: Sidebar::Files,
             sidebar_visible: true,
             narrow: false,
@@ -318,6 +324,10 @@ impl Workspace {
         self.sync_updates = Some(cx.spawn(async move |this, cx| {
             while let Some(status) = receiver.next().await {
                 let result = this.update(cx, |this, cx| {
+                    this.git.update(cx, |git, cx| git.set_status(&status, cx));
+                    if status.state != State::Running {
+                        this.refresh_git(cx);
+                    }
                     this.sync_status = Some(status);
                     cx.notify();
                 });
@@ -334,7 +344,7 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn sync_now(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_now(&mut self, message: &str, cx: &mut Context<Self>) {
         self.flush_all(cx);
         // The end waits for it even if it has not started yet.
         if let Some(status) = &mut self.sync_status
@@ -344,7 +354,7 @@ impl Workspace {
             cx.notify();
         }
         if let Some(sync) = &self.sync {
-            sync.sync_now();
+            sync.sync_now(message);
         }
     }
 
@@ -379,6 +389,7 @@ impl Workspace {
             while let Some(change) = receiver.next().await {
                 let result = this.update(cx, |this, cx| {
                     this.files_changed();
+                    this.refresh_git(cx);
                     this.rescan(cx);
                     match change {
                         Change::Paths(paths) => {
@@ -860,6 +871,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.hide_planner(cx);
+        self.git.update(cx, |git, cx| git.close_diff(cx));
         self.active = Some(ix);
         self.tab_scroll.scroll_to_item(ix);
         self.message = None;
@@ -896,7 +908,7 @@ impl Workspace {
         if self.planner.read(cx).visible {
             return self.planner.focus_handle(cx).focus(window, cx);
         }
-        match self.active {
+        match self.note_shown(cx) {
             Some(ix) => self.documents[ix].focus_handle(cx).focus(window, cx),
             None => self.focus.focus(window, cx),
         }
@@ -1131,12 +1143,22 @@ impl Workspace {
         cx.notify();
     }
 
-    fn show_sidebar(&mut self, sidebar: Sidebar, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_sidebar(
+        &mut self,
+        sidebar: Sidebar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.sidebar = sidebar;
         self.sidebar_visible = true;
         match sidebar {
             Sidebar::Files => self.tree.focus_handle(cx).focus(window, cx),
             Sidebar::Search => self.search.focus_handle(cx).focus(window, cx),
+            Sidebar::Git => {
+                self.save_all(cx);
+                self.git.update(cx, |git, cx| git.refresh(true, cx));
+                self.git.focus_handle(cx).focus(window, cx);
+            }
         }
         cx.notify();
     }
@@ -1444,6 +1466,9 @@ impl Workspace {
         if let Some(Modal::Exporting(flag)) = &self.modal {
             export_view::cancel(flag);
         }
+        if self.modal.is_none() {
+            self.git.update(cx, |git, cx| git.close_diff(cx));
+        }
         self.modal = None;
         self.message = None;
         self.tab_menu = None;
@@ -1454,9 +1479,10 @@ impl Workspace {
 
     // Rendering.
 
-    /// The note on the screen; the calendar may be there instead.
+    /// The note on the screen; the calendar or a diff may be there instead.
     pub(crate) fn note_shown(&self, cx: &App) -> Option<usize> {
-        self.active.filter(|_| !self.planner.read(cx).visible)
+        let is_covered = self.planner.read(cx).visible || self.git.read(cx).has_diff();
+        self.active.filter(|_| !is_covered)
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1705,7 +1731,9 @@ impl Workspace {
                 .child(
                     ui::button("sync-again", "Zkusit znovu")
                         .bg(color(theme::HIGHLIGHT))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.sync_now(cx))),
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.request_sync(window, cx)
+                        })),
                 ),
         )
     }
@@ -1855,11 +1883,16 @@ impl Workspace {
                     .items_center()
                     .gap_1()
                     .child(tab("Soubory", "folder", Sidebar::Files))
-                    .child(tab("Hledat", "search", Sidebar::Search)),
+                    .child(tab("Hledat", "search", Sidebar::Search))
+                    .when(
+                        self.has_repository() || self.sidebar == Sidebar::Git,
+                        |tabs| tabs.child(tab("Git", "git-branch", Sidebar::Git)),
+                    ),
             )
             .child(div().flex_1().min_h_0().child(match self.sidebar {
                 Sidebar::Files => self.tree.clone().into_any_element(),
                 Sidebar::Search => self.search.clone().into_any_element(),
+                Sidebar::Git => self.git.clone().into_any_element(),
             }))
             .children(tools)
             .child(self.render_folder(cx))
@@ -1975,7 +2008,7 @@ impl Workspace {
                             .justify_end()
                             .gap_2()
                             .child(ui::button("sync-now", "Synchronizovat teď").on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.sync_now(cx)),
+                                cx.listener(|this, _: &ClickEvent, window, cx| this.request_sync(window, cx)),
                             ))
                             .child(ui::primary_button("confirm", "Zavřít").on_click(
                                 cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -2085,6 +2118,7 @@ impl Render for Workspace {
         let has_modal = self.modal.is_some();
         let shown = self.note_shown(cx);
         let has_planner = self.planner.read(cx).visible;
+        let diff = self.git.update(cx, |git, cx| git.render_diff(cx));
         let table = self.table_place(cx);
         let has_tools = self.sidebar_visible && !narrow;
         let tools = table.map(|place| self.render_table_tools(&place, !has_tools, cx));
@@ -2127,6 +2161,7 @@ impl Render for Workspace {
                                 area.pl(px(if narrow { 20. } else { 56. }))
                             })
                             .child(self.documents[ix].element()),
+                        None if diff.is_some() => area.children(diff),
                         None if has_planner => area.child(self.planner.clone()),
                         None => area
                             .flex()
@@ -2170,6 +2205,9 @@ impl Render for Workspace {
                 }))
                 .on_action(cx.listener(|this, _: &ShowFiles, window, cx| {
                     this.show_sidebar(Sidebar::Files, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &ShowGit, window, cx| {
+                    this.show_sidebar(Sidebar::Git, window, cx)
                 }))
                 .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                     this.sidebar_visible = !this.sidebar_visible;
@@ -2221,10 +2259,15 @@ impl Render for Workspace {
                     }
                 }))
                 .on_action(cx.listener(|this, _: &Save, _, cx| this.save_all(cx)))
-                .on_action(cx.listener(|this, _: &SyncNow, _, cx| this.sync_now(cx)))
+                .on_action(
+                    cx.listener(|this, _: &SyncNow, window, cx| this.request_sync(window, cx)),
+                )
                 .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                     if this.planner.read(cx).visible {
                         this.hide_planner(cx);
+                        this.focus_editor(window, cx);
+                    } else if this.git.read(cx).has_diff() {
+                        this.git.update(cx, |git, cx| git.close_diff(cx));
                         this.focus_editor(window, cx);
                     } else if let Some(ix) = this.active {
                         this.close_tab(ix, window, cx)

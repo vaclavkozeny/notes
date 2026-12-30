@@ -69,11 +69,14 @@ pub struct Status {
     pub log: VecDeque<(SystemTime, String)>,
     /// Root of the repository.
     pub root: Option<PathBuf>,
+    /// Commits made since the start.
+    pub commits: usize,
 }
 
 enum Command {
     Changed,
-    Sync,
+    /// With the message for the commit.
+    Sync(Option<String>),
     Close(Sender<()>),
 }
 
@@ -100,6 +103,7 @@ impl Engine {
             work_tree,
             interrupt: interrupt.clone(),
             on_status: Box::new(on_status),
+            message: None,
             diverged: false,
             problem: None,
             status: Status {
@@ -108,6 +112,7 @@ impl Engine {
                 skipped: Vec::new(),
                 log: VecDeque::new(),
                 root: None,
+                commits: 0,
             },
         };
         thread::Builder::new()
@@ -124,8 +129,10 @@ impl Engine {
         let _ = self.commands.send(Command::Changed);
     }
 
-    pub fn sync_now(&self) {
-        let _ = self.commands.send(Command::Sync);
+    /// An empty message is replaced by the usual one.
+    pub fn sync_now(&self, message: &str) {
+        let message = Some(message.trim().to_owned()).filter(|text| !text.is_empty());
+        let _ = self.commands.send(Command::Sync(message));
     }
 
     /// Commits and tries to push within `limit`. The receiver gets a message
@@ -155,6 +162,8 @@ struct Worker {
     schedule: Schedule,
     status: Status,
     on_status: Box<dyn Fn(Status) + Send>,
+    /// Written by the user for the coming commit.
+    message: Option<String>,
     /// Only a person can continue; meanwhile we just commit.
     diverged: bool,
     /// Result of the last failed attempt, shown until the next one.
@@ -172,7 +181,11 @@ impl Worker {
             };
             match command {
                 Ok(Command::Changed) => self.on_change(),
-                Ok(Command::Sync) => self.cycle(Reason::Manual),
+                Ok(Command::Sync(message)) => {
+                    self.message = message;
+                    self.cycle(Reason::Manual);
+                    self.message = None;
+                }
                 Ok(Command::Close(done)) => {
                     if self.options.automatic {
                         self.cycle(Reason::Close);
@@ -366,9 +379,10 @@ impl Worker {
     }
 
     fn commit(&mut self, repository: &Repository) -> Result<(), Error> {
-        let committed = repository.commit(self.options.max_file_size)?;
+        let committed = repository.commit(self.options.max_file_size, self.message.as_deref())?;
         self.schedule.committed();
         if committed.files > 0 {
+            self.status.commits += 1;
             self.log(format!("Commit, počet souborů: {}", committed.files));
         }
         if committed.skipped != self.status.skipped {
