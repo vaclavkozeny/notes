@@ -321,7 +321,7 @@ impl SearchPanel {
             .rounded_md()
             .cursor_pointer()
             .text_color(color(if on { theme::BASE } else { theme::SUBTLE }))
-            .bg(color(if on { theme::IRIS } else { theme::OVERLAY }))
+            .bg(color(if on { theme::ACCENT } else { theme::OVERLAY }))
             .child(label)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let value = option(&mut this.options);

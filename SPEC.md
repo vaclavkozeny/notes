@@ -261,7 +261,7 @@ Cíle měř v release buildu na vaultu s 5 000 poznámkami a výsledky zapisuj d
 - I/O, git, indexace a dekódování obrázků nikdy na UI vlákně.
 - Zkratky musí fungovat na české klávesnici: žádné klíčové akce na Alt+číslice ani Ctrl+číslice. Všechny jdou přemapovat v konfiguraci.
 - Okno musí fungovat v tiling compositoru, včetně malých šířek.
-- Konfigurace v `~/.config/notes/config.toml`, cache v `~/.cache/notes/`. Barvy v tématu, výchozí tmavé Rosé Pine.
+- Konfigurace v `~/.config/notes/config.toml`, cache v `~/.cache/notes/`. Barvy v tématu, výchozí Duskfox; balíček v NixOS je přepíše systémovou paletou.
 
 ## 5. Architektura
 

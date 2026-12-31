@@ -135,7 +135,7 @@ impl Planner {
                             .text_size(px(12.))
                             .text_color(color(theme::SUBTLE))
                             .when(is_today, |div| {
-                                div.bg(color(theme::IRIS))
+                                div.bg(color(theme::ACCENT))
                                     .text_color(color(theme::BASE))
                                     .font_weight(FontWeight::BOLD)
                             })

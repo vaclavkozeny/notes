@@ -3,6 +3,7 @@
 mod assets;
 mod canvas;
 mod code;
+mod colors;
 mod document;
 mod editor;
 mod embeds;

@@ -205,7 +205,7 @@ impl Workspace {
                 let can = place.can(edit);
                 let tint = match (can, is_active) {
                     (false, _) => theme::HIGHLIGHT,
-                    (true, true) => theme::IRIS,
+                    (true, true) => theme::ACCENT,
                     (true, false) => theme::SUBTLE,
                 };
                 ui::icon_button(name, label, tint).when(can, |button| {

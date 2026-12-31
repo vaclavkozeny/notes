@@ -30,7 +30,7 @@ pub fn primary_button(
         .px_3()
         .py_1()
         .rounded_md()
-        .bg(color(theme::IRIS))
+        .bg(color(theme::ACCENT))
         .text_color(color(theme::BASE))
         .hover(|style| style.bg(color(theme::FOAM)))
         .cursor_pointer()
@@ -127,7 +127,7 @@ pub fn checkbox(id: &'static str, label: &'static str, is_checked: bool) -> Stat
                 .border_1()
                 .border_color(color(theme::MUTED))
                 .when(is_checked, |div| {
-                    div.bg(color(theme::IRIS))
+                    div.bg(color(theme::ACCENT))
                         .child(icon("check", 12., color(theme::BASE)))
                 }),
         )

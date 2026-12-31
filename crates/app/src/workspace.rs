@@ -1567,7 +1567,7 @@ impl Workspace {
                             .hover(|style| style.bg(color(theme::MUTED)))
                             .child(match marker {
                                 _ if is_pinned => {
-                                    icon("pin", 13., color(marker.unwrap_or(theme::IRIS)))
+                                    icon("pin", 13., color(marker.unwrap_or(theme::ACCENT)))
                                         .into_any_element()
                                 }
                                 Some(marker) => div()

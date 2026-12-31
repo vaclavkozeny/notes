@@ -331,7 +331,7 @@ impl Planner {
                 .cursor_pointer()
                 .border_1()
                 .border_color(color(if is_active {
-                    theme::IRIS
+                    theme::ACCENT
                 } else {
                     theme::HIGHLIGHT
                 }))

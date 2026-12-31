@@ -178,7 +178,7 @@ impl Workspace {
                         .gap_2()
                         .child(div().flex_1().min_w_0().truncate().child(short_name(path)))
                         .when(is_current, |row| {
-                            row.child(icon("check", 14., color(theme::IRIS)))
+                            row.child(icon("check", 14., color(theme::ACCENT)))
                         }),
                 )
                 .child(

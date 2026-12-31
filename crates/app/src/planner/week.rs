@@ -81,7 +81,11 @@ impl Planner {
                 .min_w_0()
                 .px_1()
                 .truncate()
-                .text_color(color(if is_today { theme::IRIS } else { theme::SUBTLE }))
+                .text_color(color(if is_today {
+                    theme::ACCENT
+                } else {
+                    theme::SUBTLE
+                }))
                 .when(is_today, |div| div.font_weight(FontWeight::BOLD))
                 .child(format!("{} {}.", WEEKDAYS[ix], day.day()))
         });
@@ -288,8 +292,8 @@ impl Planner {
                 .px_1()
                 .rounded_sm()
                 .border_1()
-                .border_color(color(theme::IRIS))
-                .bg(theme::with_alpha(theme::IRIS, 0.15))
+                .border_color(color(theme::ACCENT))
+                .bg(theme::with_alpha(theme::ACCENT, 0.15))
                 .text_size(px(11.))
                 .child(format!(
                     "{} – {}",
